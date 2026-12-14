@@ -1,0 +1,171 @@
+/*
+ * idk - Qt Style Sheet
+ * Created: 26/05/05
+ */
+
+/* Base styling */
+    QMainWindow {
+        background-color: #0d0221;
+    }
+    QWidget {
+        color: #00f0ff;
+        font-family: 'Inter', 'Roboto', 'Segoe UI', sans-serif;
+    }
+    QTabWidget::pane {
+        border: 1px solid #ff003c;
+        background-color: #0d0221;
+    }
+    QTabBar::tab {
+        background: #260b4d;
+        padding: 10px 20px;
+        margin-right: 2px;
+        border-top-left-radius: 8px;
+        border-top-right-radius: 8px;
+    }
+    QTabBar::tab:selected {
+        background: #3a0d7a;
+        border-bottom: 4px solid #f3e600;
+    }
+    QTabBar::tab:hover {
+        background: #333333;
+    }
+    QLineEdit {
+        background-color: #050505;
+        border: 1px solid #333333;
+        border-radius: 4px;
+        padding: 8px;
+        selection-background-color: #1626d9;
+    }
+    QPushButton {
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff003c, stop:1 #b3002b); border: 1px solid #00f0ff;
+        border-radius: 8px;
+        padding: 10px;
+        font-family: 'Inter', 'Roboto', 'Segoe UI', sans-serif;
+        font-weight: bold;
+        text-transform: uppercase;
+    }
+    QPushButton:hover {
+        background-color: #ff3363; border: 1px solid #f3e600;
+    }
+    QPushButton:pressed {
+        background-color: #b3002b; border: 1px solid #00f0ff; padding-top: 12px;
+    }
+    QPushButton#Destructive {
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #e31d12, stop:1 #800000); border-bottom: 3px solid #600000;
+        border-bottom: 3px solid #600000;
+    }
+    QPushButton#Destructive:hover {
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff3326, stop:1 #e31d12); border-bottom: 3px solid #600000;
+        border-bottom: 3px solid #600000;
+    }
+    QPushButton#Destructive:pressed {
+        background-color: #bd180f; border-bottom: 1px solid #600000; padding-top: 12px; padding-bottom: 8px;
+    }
+    QComboBox {
+        background-color: #050505;
+        border: 1px solid #333333;
+        border-radius: 8px;
+        padding: 5px;
+    }
+    QComboBox::drop-down {
+        border: none;
+        background: transparent;
+        width: 30px;
+    }
+    QComboBox::down-arrow {
+        image: none;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-top: 5px solid #555;
+        margin-right: 10px;
+    }
+    QComboBox::down-arrow:hover {
+        border-top: 5px solid #f3e600;
+    }
+    QCalendarWidget QWidget#qt_calendar_navigationbar {
+        background-color: #260b4d;
+    }
+    QCalendarWidget QAbstractItemView {
+        background-color: #0d0221;
+        color: #00f0ff;
+        selection-background-color: #1626d9;
+        selection-color: #00f0ff;
+        border: none;
+        outline: none;
+        font-size: 13px;
+        padding: 5px;
+    }
+    QCalendarWidget QWidget#qt_calendar_calendarview {
+        background-color: #0d0221;
+    }
+    QCalendarWidget {
+        min-height: 400px;
+        min-width: 450px;
+        border: 2px solid #ff003c;
+        background-color: #0d0221;
+    }
+    QCalendarWidget QToolButton {
+        height: 30px;
+        width: 80px;
+        color: #00f0ff;
+        font-size: 14px;
+        icon-size: 20px, 20px;
+        background-color: #260b4d;
+    }
+    QCalendarWidget QTableView {
+        alternate-background-color: #1a0833;
+    }
+    QTableWidget {
+        background-color: #0d0221;
+        gridline-color: #222222;
+        border: none;
+        selection-background-color: #111111;
+    }
+    QHeaderView::section {
+        background-color: #260b4d;
+        color: #00f0ff;
+        padding: 5px;
+        border: 1px solid #ff003c;
+        font-weight: bold;
+    }
+    QScrollBar:vertical {
+        background: #000208;
+        width: 12px;
+        margin: 0px;
+    }
+    QScrollBar::handle:vertical {
+        background: #ff003c;
+        min-height: 20px;
+        border-radius: 6px;
+    }
+    QScrollBar::handle:vertical:hover {
+        background: #ff4c77;
+    }
+    QScrollBar::handle:vertical:pressed {
+        background: #e80037;
+    }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+        height: 0px;
+    }
+    QScrollBar:horizontal {
+        background: #000208;
+        height: 12px;
+        margin: 0px;
+    }
+    QScrollBar::handle:horizontal {
+        background: #ff003c;
+        min-width: 20px;
+        border-radius: 6px;
+    }
+    QScrollBar::handle:horizontal:hover {
+        background: #ff4c77;
+    }
+    QScrollBar::handle:horizontal:pressed {
+        background: #e80037;
+    }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+        background: none;
+    }
+
+/* Add your QSS styles here */

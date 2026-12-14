@@ -1,0 +1,35 @@
+* Add a custom frequency option to all interest related tabs.
+    * Next to the frequency there will be a small square window (darker internal shading compared to its surroundings) which will display the frequency of the interest and if set to custom (frequency option) the user will be able to set the frequency.
+
+* Mean rate:
+    * Instead of "Effective Mean Rate:" it should be "Effective Mean Rate (Annual):"
+    * Remove rounding feature
+
+* History:
+    * Replace Sqlite with SQLCipher
+
+* Admin tab:
+    * Password = "idk"
+    * Terminal access.
+    * View of all internal files (py files and the such)
+
+* Future & present value tab:
+    * tools already present
+    * refactor code for accuracy (Decimal)
+    * connect to mean calculator so that calculations can be done for changing interests.
+
+* Advanced calculator:
+    * Variable calculator:
+        * Save function to save custom formulas from user so that the user doesnt have to type the formula every time.
+    * Precise variable calculator:
+        * The function already exists, just need to implement it and the saved formula's from the variable calculator should be shared between the two calculators (variable and precise variable).
+    * Date/time calculator:
+        * Add a date/time calculator so that the user can calculate exact dates (day/month/year +- number (days, years or months)).
+
+* Visuals:
+    * Use Polars, Holoviews and Datashader for visualizations.
+    * Allow user to select data from history tab to be used for graphical/analytical purposes.
+    * Ability to connect to the other tabs for real-time data updates.
+
+* Overall:
+    * Add an option to use calendar instead of periods for all period related tabs.

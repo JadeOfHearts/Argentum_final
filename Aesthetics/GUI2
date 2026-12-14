@@ -1,0 +1,73 @@
+■ ARGENTUM - MASTER DESIGN DOCUMENT (GUI2) ■
+
+▶ 1. CORE AESTHETICS (The Bases)
+-------------------------------------------------
+• Colour Pallet (Primary Reference):
+    * colour_pallet["C_BLACK"]: Window & Content Backgrounds
+    * colour_pallet["C_WHITE"]: Primary Text & Labels
+    * colour_pallet["C_PURPLE"]: Mathematical Results (Standard)
+    * colour_pallet["C_CYAN"]: Result Highlights & Active Tab Indicators
+    * colour_pallet["C_POLICE"]: Action Buttons (Calculate, Convert)
+    * colour_pallet["C_CRIMSON"]: Errors, Destructive Actions (Clear, Help Tab Header)
+    * colour_pallet["C_EMERALD"]: Success, History Tab Header, Add Buttons
+    * colour_pallet["C_YELLOW"]: Warnings, Operators, Add Quote Button
+    * colour_pallet["C_ORCHID"]: Delete Specific Entry
+    * colour_pallet["C_ROYAL_BLUE"]: Brackets in Syntax Highlighting
+    * colour_pallet["C_SLATE"]: Placeholder Text in Input Fields
+
+• Typography:
+    * font_styles["primary"]: UI Labels, Buttons, Menus (Gunplay)
+    * font_styles["monospace"]: Terminal Displays, Results, Math Input (Fira Code)
+
+▶ 2. MODULE SPECIFICATIONS
+-------------------------------------------------
+
+• Calculator (The Terminal):
+    * Display Area: Black terminal-style output (colour_pallet["C_BLACK"])
+    * Labels: "Equation:" and "Result:" in bold (text_styles["bold"])
+    * Typing Effect: Results are animated to appear as if typed in real-time.
+    * Highlighting:
+        - Numbers: colour_pallet["C_WHITE"]
+        - Operators: colour_pallet["C_YELLOW"]
+        - Brackets: colour_pallet["C_ROYAL_BLUE"]
+        - Final Answer: colour_pallet["C_PURPLE"] (Standard) or colour_pallet["C_CYAN"] (Highlight)
+    * Buttons:
+        - Calculate: colour_pallet["C_POLICE"] [Enter Shortcut]
+        - Clear: colour_pallet["C_CRIMSON"] [Esc Shortcut]
+
+• Rate Converter (Precision Exchange):
+    * Inputs: Rate (%), Compounding Type, Frequency (Source & Target)
+    * Live Preview: Result updates instantly as fields change.
+    * Quick Actions:
+        - Swap: Flips source and target settings.
+        - Copy: Copies the precise periodic rate to clipboard.
+
+• Mean Rate (Geometric Intelligence):
+    * Dynamic Segments: Scrollable list of interest periods.
+    * Controls: "Add Segment" (Emerald), "Remove Selected" (Orchid).
+
+• History (The Ledger):
+    * Header Styling: Background set to colour_pallet["C_EMERALD"]
+    * Search: Case-insensitive filtering across all metadata.
+    * Export: One-click CSV generation for record keeping.
+
+▶ 3. BEHAVIORAL LOGIC & SHORTCUTS
+-------------------------------------------------
+• Navigation:
+    * Tab Switching: Ctrl + [1-0] or Mouse Scroll on Tab Bar (Quick Switch).
+• Power Commands:
+    * [Enter]: Trigger primary module action.
+    * [Esc]: Clear current active input.
+    * [Ctrl + Q]: Safe Application Termination.
+• Persistence:
+    * History logs and settings (Quote permissions, etc.) are stored in encrypted SQLite (SQLCipher).
+
+▶ 4. SETTINGS & PHILOSOPHY
+-------------------------------------------------
+• Quote Engine:
+    * Permission Levels: Default, Allow All, Custom.
+    * Management: Full control to view or purge all quotes from the ledger.
+• The "Argentum" Diction:
+    * "Bless the precision."
+    * "Your ledger is clean."
+    * "Time is the fire in which we burn."

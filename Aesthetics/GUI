@@ -1,0 +1,105 @@
+Info (for viewing purposes only, not for actual use):
+    ·colours:
+        *#000000: black
+        *#fcfcfc: white
+        *#7f00ff: purple
+        *#1626d9: police blue
+        *#e31d12: red
+        *#04cf29: green
+        *#e0e00d: yellow
+        *#ba37bd: pink purple
+
+main tabs - (if the colour of text is not give, assume its #fcfcfc)
+
+    Calculator:
+        •Calculate button:
+            *Colour of button: #1626d9
+            • shortcut: Enter
+        •Black square display:
+            •"Equation:" {Equation}
+            •"Result:" {Result}
+                *Colour of {Result} text: #7f00ff
+                *Colour of "Result" text: #fcfcfc
+        •Lining (lines which divide different inputs and outputs into their own groups, 1 group consisting of Equation and Result):
+            *Colour of lining: #fcfcfc
+            *straight line; no underscores.
+            •Scrollbar for when equation is too long to fit on screen or there isn't enough space for all segments
+                *Colour of scrollbar: #000208
+        •Clear button to clear all inputs + clear button for displayed results:
+            *Colour of clear buttons: e31d12
+            *spacing: Calculate button takes up 1/2 of the horizontal space; Clear buttons take up 1/4 of the horizontal space each.
+
+        •A input bar/text box with gray text saying "Enter equation:":
+            *Colour of grey text: #a4a7b0
+
+    Rate converter:
+        •5 main input bars:
+            •Rate(%):
+                •Text box
+            •Current compounding:
+                •Drop down menu
+            •Current frequency:
+                •Drop down menu
+            •Intended compounding:
+                •Drop down menu
+            •Intended frequency:
+                •Drop down menu
+        "Convert" button:
+            *Colour of button: #1626d9
+
+    Mean rate:
+        •Segment:
+            •Rate(%)
+            •Compounding
+            •Frequency
+            •Duration (Years)
+            ♦Left side of the segment - number indicating which segment it is (e.g. "1" for first segment)
+        •3 buttons:
+            •Same vertical height shared equally: Add segment, Remove selected.
+            •Below - "Calculate effective mean rate"
+
+    Settings:
+        •Quotes setting button:
+            •Quote on startup:
+                •True/False
+            •Quote permissions:
+                •Default (Family friendly):
+                    * "Argentum: It doesn't forgive, and it never forgets a decimal."
+                    * "Argentum: Because that red convertible isn't going to fund itself."
+                    * "Argentum: Because a mind like yours deserves a tool this sharp."
+                    * "The weight of your future is heavy. Let me carry the decimals."
+                    * "In the name of the Principal, the Interest, and the Holy Margin. Your ledger is clean. Go and spend no more."
+                    * "Bless the precision. For with me, your burden is finally weightless."
+                    * "Argentum: Time is the fire in which we burn. I am the tool that measures the ash."
+                •Allow all (Allows all saved quotes to be displayed upon startup)
+                •Custom (Allows user to add/remove quotes in the displayable quotes list)
+            •Add Quote button:
+                •opens a window with a text box to enter a quote
+                *Colour of button: #e0e00d
+                *Colour of text: #000000
+            •Remove Quote button:
+                *Colour of button:
+    Help:
+        *Tab colour: e31d12
+        Functions/commands:
+            •Displays all shortcuts and their functions + commands
+        Calculator:
+            •Displays how certain maths functions are used in the calculator tab (e.g. logarithms)
+
+
+    History/scenarios:
+        *Tab colour: #04cf29
+        •Displays saved results from previous calculations (Calculator or otherwise)
+            •Logs:
+                •Name of variable to be saved (Named by user)
+                •Category (Tab name)
+                •Detail (Calculation or user input details)
+                    •"+" button to fully display details.
+                •Result (Results from user input)
+            •"Clear all" button to clear all logs.
+                *Colour of button: #e31d12
+            •"Delete" button to delete a specific log:
+                *Colour of button: #ba37bd
+            •"Reload" button to update displayed logs.
+                *Colour of button: #04cf29
+
