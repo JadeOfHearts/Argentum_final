@@ -301,31 +301,153 @@ class FinancialEngine:
 
         return Decimal(str(rate * 100.0))
 
-    # ── universal / heavy-duty symbolic solvers ───────────────────────────────
+    # ── universal / guarded multi-stage variable solver ───────────────────────
+
+    @staticmethod
+    def _can_solve_symbolically_fast(eq_sub: sp.Expr, sym: sp.Symbol) -> bool:
+        """Prevents sp.solve from hanging on high-degree annuities like (1+i)**(-360)."""
+        for pw in eq_sub.atoms(sp.Pow):
+            if pw.base.has(sym) and pw.exp.is_number:
+                try:
+                    if abs(float(pw.exp.evalf())) > 4:
+                        return False
+                except Exception:
+                    return False
+        try:
+            num, _ = sp.fraction(sp.together(eq_sub))
+            if num.is_polynomial(sym):
+                return sp.Poly(num, sym).degree() <= 4
+        except Exception:
+            pass
+        return eq_sub.count(sym) == 1
+
+    def solve_variable_equation(
+        self,
+        formula_string: str,
+        missing_variable: str,
+        known_values: dict[str, float],
+        prefer_heavy: bool = False,
+    ) -> dict:
+        """
+        Arbitrary-bracket, collision-safe, multi-stage variable solver.
+        Returns {'roots': list[float], 'primary': float, 'residuals': list[float],
+                 'stage': str, 'lhs': sp.Expr, 'rhs': sp.Expr | None}.
+        """
+        from scipy.optimize import brentq
+
+        lhs, rhs = self.evaluator.parse_equation_parts(
+            formula_string, evaluate=True, mode="variable"
+        )
+        expr = sp.Add(lhs, -rhs) if rhs is not None else lhs
+
+        sym_map = {str(s): s for s in expr.free_symbols}
+        if missing_variable not in sym_map:
+            raise ValueError(f"Target '{missing_variable}' is not present in the formula.")
+
+        target_sym = sp.Symbol(missing_variable, real=True)
+        expr = expr.xreplace({sym_map[missing_variable]: target_sym})
+        subs = {
+            sym_map[k]: sp.Rational(str(v))
+            for k, v in known_values.items()
+            if k in sym_map and k != missing_variable
+        }
+        eq_sub = expr.subs(subs)
+        fast_fn = sp.lambdify(target_sym, eq_sub, "numpy")
+
+        def _residual(x: float) -> float:
+            try:
+                return abs(float(fast_fn(x)))
+            except Exception:
+                return float("inf")
+
+        real_sols: list[float] = []
+        stage_used = ""
+
+        # Stage 1: Guarded Algebraic Isolation
+        if not prefer_heavy and self._can_solve_symbolically_fast(eq_sub, target_sym):
+            try:
+                for s in sp.solve(eq_sub, target_sym, check=False, simplify=False):
+                    val = complex(s.evalf(30))
+                    if abs(val.imag) < 1e-10:
+                        v = float(val.real)
+                        if _residual(v) < 1e-6 and not any(abs(v - r) < 1e-8 for r in real_sols):
+                            real_sols.append(v)
+                if real_sols:
+                    stage_used = "Algebraic (Exact)"
+            except Exception:
+                pass
+
+        # Stage 2: Vectorized Bracketed Brentq Scan across [-1e6, 1e6]
+        if not real_sols:
+            pos_probes = np.geomspace(1e-8, 1e6, 500)
+            probes = np.concatenate([-pos_probes[::-1], [0.0], pos_probes])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                vals = np.empty_like(probes)
+                for idx, p in enumerate(probes):
+                    try:
+                        y = float(fast_fn(p))
+                        vals[idx] = y if np.isfinite(y) else np.nan
+                    except Exception:
+                        vals[idx] = np.nan
+
+                for idx in range(len(probes) - 1):
+                    y1, y2 = vals[idx], vals[idx + 1]
+                    if np.isfinite(y1) and np.isfinite(y2) and y1 * y2 < 0:
+                        try:
+                            root = float(brentq(
+                                fast_fn, float(probes[idx]), float(probes[idx + 1]), xtol=1e-13
+                            ))
+                            if _residual(root) < 1e-6 and not any(abs(root - r) < 1e-6 for r in real_sols):
+                                real_sols.append(root)
+                        except Exception:
+                            pass
+            if real_sols:
+                stage_used = "Bracketed Brentq"
+
+        # Stage 3: Multi-Start fsolve Fallback (catches tangent roots like (x-3)^2 = 0)
+        if not real_sols:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for g in (0.05, 0.1, 1.0, -1.0, 0.0, 10.0, 100.0, 1000.0):
+                    try:
+                        res, _, ier, _ = fsolve(fast_fn, g, full_output=True)
+                        v = float(res[0])
+                        if ier == 1 and _residual(v) < 1e-6 and not any(abs(v - r) < 1e-6 for r in real_sols):
+                            real_sols.append(v)
+                    except Exception:
+                        continue
+            if real_sols:
+                stage_used = "Multi-Start fsolve"
+
+        if not real_sols:
+            raise ValueError("No real convergence found — verify domain constraints and known values.")
+
+        real_sols.sort()
+        # Prefer smallest strictly positive root as primary financial solution when present
+        pos_roots = [r for r in real_sols if r > 0]
+        primary = pos_roots[0] if pos_roots else real_sols[-1]
+
+        return {
+            "roots": real_sols,
+            "primary": primary,
+            "residuals": [_residual(r) for r in real_sols],
+            "stage": stage_used,
+            "lhs": lhs,
+            "rhs": rhs,
+        }
 
     def universal_solver(self, formula_string: str, missing_variable: str,
                          guess: float = 1.0, **known_values) -> float:
-        equation              = sp.sympify(formula_string)
-        equation_with_numbers = equation.subs(known_values)
-        target                = sp.Symbol(missing_variable)
-        solution              = sp.nsolve(equation_with_numbers, target, guess)
-        return float(solution)
+        return self.solve_variable_equation(
+            formula_string, missing_variable, known_values, prefer_heavy=False
+        )["primary"]
 
     def heavy_duty_solver(self, formula_string: str, missing_variable: str,
                           **known_values) -> float:
-        equation              = sp.sympify(formula_string)
-        equation_with_numbers = equation.subs(known_values)
-        target_var            = sp.Symbol(missing_variable)
-        fast_fn               = sp.lambdify(target_var, equation_with_numbers, "numpy")
-
-        guesses = [1.0, 0.1, 0.01, 0.001, 10.0, 100.0, 1000.0, 10000.0, 100000.0]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            for g in guesses:
-                result, _, ier, _ = fsolve(fast_fn, g, full_output=True)
-                if ier == 1 and abs(fast_fn(result[0])) < 1e-7:
-                    return float(result[0])
-        raise ValueError("Could not solve equation — no convergence.")
+        return self.solve_variable_equation(
+            formula_string, missing_variable, known_values, prefer_heavy=True
+        )["primary"]
 
     # ── FV/PV sympy solver ────────────────────────────────────────────────────
 

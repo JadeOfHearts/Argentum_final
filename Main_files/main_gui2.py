@@ -3,6 +3,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Stdlib
 # ─────────────────────────────────────────────────────────────────────────────
+import math
 import sys
 import os
 import re
@@ -36,13 +37,13 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QInputDialog,
     QMessageBox, QFileDialog, QListWidget, QTableView,
     QGroupBox, QStackedWidget, QSpinBox, QSplashScreen,
-    QListWidgetItem, )
+    QListWidgetItem, QSplitter, QMenu, QAbstractItemView, QAbstractItemDelegate, )
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QEvent, QTimer, QDateTime, QAbstractTableModel,
+    Qt, pyqtSignal, QEvent, QTimer, QDateTime, QAbstractTableModel, QModelIndex, QPointF,
 )
 from PyQt6.QtGui import (
     QColor, QFont, QFontDatabase,
-    QIcon, QShortcut, QKeySequence, QPixmap, QPainter,
+    QIcon, QShortcut, QKeySequence, QPixmap, QPainter, QPainterPath, QPen, QBrush, QPolygonF,
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
@@ -50,7 +51,7 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 # Argentum's internal files
 # ─────────────────────────────────────────────────────────────────────────────
 from Main_files.utilities.utils import (DatabaseManager,
-                                        ArgentumHighlighter, QuoteManager, symbol_conversion,soft_conversion)
+                                        ArgentumHighlighter, QuoteManager, symbol_conversion)
 from Main_files.engine import FinancialEngine
 from Aesthetics.Aesthetic import (themes)
 from Main_files.graphs.graph_engine import GraphEngine
@@ -376,6 +377,326 @@ class LoanTableModel(QAbstractTableModel):
         self._data = new_data
         self.endResetModel()
 
+# ─────────────────────────────────────────────────────────────────────────────
+# SheetTableModel & SheetTableView (Stochastic DAG Grid + Bezier Arrow Overlay)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _sheet_col_to_idx(col: str) -> int:
+    n = 0
+    for ch in col.upper():
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n - 1
+
+
+def _sheet_idx_to_col(idx: int) -> str:
+    s = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        s = chr(ord("A") + rem) + s
+    return s
+
+
+class SheetTableModel(QAbstractTableModel):
+    sheet_changed = pyqtSignal()
+
+    def __init__(self, graph, rows: int = 100, cols: int = 26, parent=None):
+        super().__init__(parent)
+        from Main_files.utilities.sheet_engine import StochasticDist
+        self._stoch_cls = StochasticDist
+        self.graph = graph
+        self._rows = rows
+        self._cols = cols
+
+        # Interactive overlay states
+        self.heatmap_active: bool = False
+        self.heatmap_data: dict[str, dict] = {}
+        self.shock_active: bool = False
+        self.shock_map: dict[str, float] = {}
+        self.shock_deltas: dict[str, dict] = {}
+        self.dead_wood_active: bool = False
+        self.dead_wood_set: set[str] = set()
+
+    def rowCount(self, parent=QModelIndex()):
+        return self._rows
+
+    def columnCount(self, parent=QModelIndex()):
+        return self._cols
+
+    @staticmethod
+    def addr_from_rc(row: int, col: int) -> str:
+        return f"{_sheet_idx_to_col(col)}{row + 1}"
+
+    @staticmethod
+    def rc_from_addr(addr: str) -> tuple[int, int] | None:
+        m = re.match(r"^([A-Za-z]+)([1-9]\d*)$", addr.strip())
+        match m:
+            case None:
+                return None
+            case _:
+                return int(m.group(2)) - 1, _sheet_col_to_idx(m.group(1))
+
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return (
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsEditable
+        )
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        match (orientation, role):
+            case (Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole):
+                return _sheet_idx_to_col(section)
+            case (Qt.Orientation.Vertical, Qt.ItemDataRole.DisplayRole):
+                return str(section + 1)
+            case _:
+                return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        addr = self.addr_from_rc(index.row(), index.column())
+        node = self.graph.cells.get(addr)
+
+        match role:
+            case Qt.ItemDataRole.DisplayRole:
+                if node is None:
+                    return ""
+                if self.shock_active and addr in self.shock_map:
+                    dp = node.visual_dp if node.visual_dp is not None else 4
+                    return f"⚡ {self.shock_map[addr]:,.{dp}f}"
+                if self.shock_active and addr in self.shock_deltas:
+                    d = self.shock_deltas[addr]
+                    dp = node.visual_dp if node.visual_dp is not None else 4
+                    return f"{d['shock']:,.{dp}f} ({d['delta']:+,.{dp}f})"
+                return node.display_text()
+
+            case Qt.ItemDataRole.EditRole:
+                if self.shock_active and addr in self.shock_map:
+                    return str(self.shock_map[addr])
+                return node.raw_input if node is not None else ""
+
+            case Qt.ItemDataRole.TextAlignmentRole:
+                if node is not None and isinstance(node.cached_value, str):
+                    return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+
+            case Qt.ItemDataRole.ForegroundRole:
+                if node is None:
+                    return None
+                if node.error:
+                    return QColor(cp["C_CRIMSON"])
+                if self.shock_active and (addr in self.shock_map or addr in self.shock_deltas):
+                    return QColor(cp["C_YELLOW"])
+                if isinstance(node.cached_value, self._stoch_cls):
+                    return QColor(cp["C_CYAN"])
+                return QColor(cp["C_WHITE"])
+
+            case Qt.ItemDataRole.BackgroundRole:
+                if node is not None and node.error:
+                    c = QColor(cp["C_CRIMSON"])
+                    c.setAlpha(55)
+                    return c
+                if self.heatmap_active and addr in self.heatmap_data:
+                    elast = self.heatmap_data[addr]["elasticity"]
+                    max_e = max(
+                        (abs(v["elasticity"]) for v in self.heatmap_data.values()),
+                        default=1.0,
+                    ) or 1.0
+                    intensity = min(1.0, abs(elast) / max_e)
+                    c = QColor(cp["C_EMERALD"] if elast >= 0 else cp["C_CRIMSON"])
+                    c.setAlpha(int(35 + 145 * intensity))
+                    return c
+                if self.dead_wood_active and addr in self.dead_wood_set:
+                    c = QColor(cp["C_YELLOW"])
+                    c.setAlpha(40)
+                    return c
+                if node is not None and node.pinned_hud:
+                    c = QColor(cp["C_ROYAL_BLUE"])
+                    c.setAlpha(45)
+                    return c
+                return None
+
+            case Qt.ItemDataRole.ToolTipRole:
+                if node is None or not node.raw_input:
+                    return None
+                lines = [f"{addr}: {node.raw_input}"]
+                if node.core_dp is not None:
+                    lines.append(f"Core Rounding: {node.core_dp} d.p.")
+                if isinstance(node.cached_value, self._stoch_cls):
+                    d = node.cached_value
+                    lines.append(f"E[X] = {d.mean:,.6f}  |  SD = {d.std:,.6f}")
+                    try:
+                        q05, q95 = d.quantile(0.05), d.quantile(0.95)
+                        lines.append(f"5% / 95%: {q05:,.4f} / {q95:,.4f}")
+                    except Exception:
+                        pass
+                if self.heatmap_active and addr in self.heatmap_data:
+                    h = self.heatmap_data[addr]
+                    lines.append(f"∂Y/∂{addr} = {h['partial']:,.6f}  |  Elasticity = {h['elasticity']:+.4f}")
+                if self.shock_active and addr in self.shock_deltas:
+                    s = self.shock_deltas[addr]
+                    lines.append(f"Base: {s['base']:,.4f} -> Shock: {s['shock']:,.4f} ({s['pct']:+.2f}%)")
+                return "\n".join(lines)
+
+            case _:
+                return None
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if not index.isValid() or role != Qt.ItemDataRole.EditRole:
+            return False
+        addr = self.addr_from_rc(index.row(), index.column())
+        text = str(value).strip()
+
+        match self.shock_active:
+            case True:
+                if text == "":
+                    self.shock_map.pop(addr, None)
+                else:
+                    try:
+                        self.shock_map[addr] = float(self.graph.evaluator.evaluate(text))
+                    except Exception:
+                        return False
+                self._recompute_shocks()
+            case False:
+                self.graph.set_cell(addr, text)
+                if self.dead_wood_active:
+                    self.dead_wood_set = set(self.graph.find_dead_wood())
+
+        self.refresh_all()
+        return True
+
+    def _recompute_shocks(self):
+        self.shock_deltas.clear()
+        if not self.shock_map:
+            return
+        for addr, node in self.graph.cells.items():
+            if node.upstream and node.root_expr is not None:
+                try:
+                    self.shock_deltas[addr] = self.graph.evaluate_shock_delta(addr, self.shock_map)
+                except Exception:
+                    pass
+
+    def update_heatmap_for(self, target_addr: str | None):
+        self.heatmap_data = {}
+        if self.heatmap_active and target_addr and target_addr in self.graph.cells:
+            try:
+                self.heatmap_data = self.graph.compute_sensitivities(target_addr)
+            except Exception:
+                self.heatmap_data = {}
+        self.refresh_all()
+
+    def refresh_all(self):
+        tl = self.index(0, 0)
+        br = self.index(self._rows - 1, self._cols - 1)
+        self.dataChanged.emit(tl, br)
+        self.sheet_changed.emit()
+
+
+class SheetTableView(QTableView):
+    """QTableView with anti-aliased cubic Bezier DAG dependency arrows painted on viewport."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.show_dag: bool = False
+        self.selected_addr: str | None = None
+
+    def set_dag_state(self, enabled: bool, selected_addr: str | None = None):
+        self.show_dag = enabled
+        if selected_addr is not None:
+            self.selected_addr = selected_addr
+        self.viewport().update()
+
+    def paintEvent(self, event):
+        # 1. Paint standard grid & cells first
+        super().paintEvent(event)
+
+        if not self.show_dag or not self.selected_addr:
+            return
+        model = self.model()
+        if not isinstance(model, SheetTableModel):
+            return
+        node = model.graph.cells.get(self.selected_addr)
+        if node is None:
+            return
+        center_rc = model.rc_from_addr(self.selected_addr)
+        if center_rc is None:
+            return
+        center_rect = self.visualRect(model.index(*center_rc))
+        if not center_rect.isValid():
+            return
+        center_pt = QPointF(center_rect.center())
+
+        painter = QPainter(self.viewport())
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+            # Upstream -> Selected cell (C_CYAN)
+            for up_addr in node.upstream:
+                rc = model.rc_from_addr(up_addr)
+                if rc is None:
+                    continue
+                rect = self.visualRect(model.index(*rc))
+                if rect.isValid():
+                    self._draw_bezier_arrow(
+                        painter, QPointF(rect.center()), center_pt, QColor(cp["C_CYAN"])
+                    )
+
+            # Selected cell -> Downstream dependents (C_ORCHID)
+            for dn_addr in node.downstream:
+                rc = model.rc_from_addr(dn_addr)
+                if rc is None:
+                    continue
+                rect = self.visualRect(model.index(*rc))
+                if rect.isValid():
+                    self._draw_bezier_arrow(
+                        painter, center_pt, QPointF(rect.center()), QColor(cp["C_ORCHID"])
+                    )
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _draw_bezier_arrow(painter: QPainter, start: QPointF, end: QPointF, colour: QColor):
+        dx = end.x() - start.x()
+        dy = end.y() - start.y()
+        dist = math.hypot(dx, dy)
+        if dist < 2.0:
+            return
+
+        # Curve control points offset perpendicular to chord for clear readability
+        bend = min(45.0, dist * 0.25)
+        nx, ny = -dy / dist, dx / dist
+        c1 = QPointF(start.x() + dx * 0.33 + nx * bend, start.y() + dy * 0.33 + ny * bend)
+        c2 = QPointF(start.x() + dx * 0.67 + nx * bend, start.y() + dy * 0.67 + ny * bend)
+
+        path = QPainterPath(start)
+        path.cubicTo(c1, c2, end)
+
+        pen = QPen(colour, 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        # Source anchor dot
+        painter.setBrush(QBrush(colour))
+        painter.drawEllipse(start, 3.0, 3.0)
+
+        # Arrowhead tangent to the curve's arrival vector (c2 -> end)
+        angle = math.atan2(end.y() - c2.y(), end.x() - c2.x())
+        arrow_len = 9.0
+        spread = math.pi / 6.5
+        p1 = QPointF(
+            end.x() - arrow_len * math.cos(angle - spread),
+            end.y() - arrow_len * math.sin(angle - spread),
+        )
+        p2 = QPointF(
+            end.x() - arrow_len * math.cos(angle + spread),
+            end.y() - arrow_len * math.sin(angle + spread),
+        )
+        painter.drawPolygon(QPolygonF([end, p1, p2]))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ScrollableTabBar
@@ -1887,26 +2208,399 @@ def _build_formula_html(item: dict, notation: str, cp: dict) -> str:
 # SYMBOL PALETTE GROUPS  (module-level constant, used by init_calculator_tab)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Tuple schema: (button_label, text_to_insert, cursor_backstep_from_end)
 _CALC_SYMBOL_GROUPS = [
-    ("CONST",   [("\u03c0", "\u03c0")]),  # inserts π char; symbol_conversion maps π→pi
-    ("MATH",    [("\u221a",   "sqrt("),   ("|x|",  "abs("),  ("x!",  "factorial("),
-                 ("\u230ax\u230b", "floor("), ("\u2308x\u2309", "ceil("),
-                 ("x\u207f", "**"),       ("x\u00b2", "**2")]),
-    ("TRIG",    [("sin",  "sin("),  ("cos",   "cos("),  ("tan",  "tan("),
-                 ("asin", "asin("), ("acos",  "acos("), ("atan", "atan("),
-                 ("sinh", "sinh("), ("cosh",  "cosh(")]),
-    ("LOG",     [("ln",       "log("),      ("log\u2081\u2080", "log(,10)"),
-                 ("log\u2082", "log(,2)"), ("e\u02e3",           "exp(")]),
-    ("CALC",    [("\u03a3", "Sum("), ("\u220f", "Product(")]),
-    ("FINANCE", [("(1+i)\u207f",   "(1+i)**n"),
-                 ("v\u207f",        "1/(1+i)**n"),
-                 ("a\u208f|",       "(1-(1+i)**(-n))/i"),
-                 ("s\u208f|",       "((1+i)**n-1)/i"),
-                 ("\u03b4",          "log(1+i)")]),
+    ("CONST",    [("π", "π", 0), ("e", "e", 0), ("∞", "∞", 0), ("Ans", "Ans", 0)]),
+    ("OPS",      [("×", "×", 0), ("÷", "÷", 0), ("%", "%", 0), ("xⁿ", "^", 0),
+                  ("x²", "²", 0), ("x!", "!", 0), ("[ ]", "[]", 1), ("{ }", "{}", 1)]),
+    ("MATH",     [("√", "sqrt()", 1), ("|x|", "abs()", 1),
+                  ("⌊x⌋", "floor()", 1), ("⌈x⌉", "ceil()", 1)]),
+    ("TRIG",     [("sin", "sin()", 1), ("cos", "cos()", 1), ("tan", "tan()", 1),
+                  ("asin", "asin()", 1), ("acos", "acos()", 1), ("atan", "atan()", 1),
+                  ("atan2", "atan2(, )", 3), ("sinh", "sinh()", 1), ("cosh", "cosh()", 1)]),
+    ("LOG",      [("ln", "ln()", 1), ("log₁₀", "log10()", 1),
+                  ("log₂", "log2()", 1), ("logₐ", "log(, )", 3), ("eˣ", "exp()", 1)]),
+    ("CALC",     [("∫", "∫(, (x, 0, 1))", 12), ("d/dx", "diff(, x)", 4),
+                  ("Σ", "Sum(, (k, 1, 10))", 13), ("∏", "Product(, (k, 1, 5))", 12)]),
 ]
 
+_RATE_VAR_EXACT = {"i", "r", "g", "j", "d", "delta", "rate", "interest", "yield", "apr", "ear"}
 
 
+def _is_rate_var(name: str) -> bool:
+    low = name.lower()
+    return (
+            low in _RATE_VAR_EXACT
+            or low.startswith(("i_", "r_", "rate_"))
+            or low.endswith(("_rate", "_pct"))
+    )
+
+
+def _build_var_katex_shell(cp_dict: dict) -> str:
+    """Persistent, zero-reload KaTeX display for Variable Calc previews & multi-root results."""
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<style>
+  :root {{
+    --bg: {cp_dict['C_BLACK']}; --card: {cp_dict['C_DARKER_BG']};
+    --border: {cp_dict['C_BORDER_333']}; --text: {cp_dict['C_WHITE']};
+    --slate: {cp_dict['C_SLATE']}; --cyan: {cp_dict['C_CYAN']};
+    --emerald: {cp_dict['C_EMERALD']}; --crimson: {cp_dict['C_CRIMSON']};
+    --yellow: {cp_dict['C_YELLOW']};
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    background: var(--bg); color: var(--text);
+    font-family: 'Inter', 'Segoe UI', sans-serif;
+    padding: 12px 16px; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .panel {{
+    width: 100%; background: var(--card);
+    border: 1px solid var(--border); border-left: 3px solid var(--cyan);
+    border-radius: 10px; padding: 14px 18px;
+  }}
+  .panel.err {{ border-left-color: var(--crimson); }}
+  .hdr {{
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 8px; font-size: 10px; color: var(--slate);
+    text-transform: uppercase; letter-spacing: 0.08em;
+  }}
+  .badge {{
+    padding: 2px 8px; border-radius: 4px; font-weight: 700;
+    background: rgba(4, 207, 41, 0.14); color: var(--emerald);
+    border: 1px solid rgba(4, 207, 41, 0.4);
+  }}
+  .eq-box {{ text-align: center; padding: 6px 0; overflow-x: auto; font-size: 1.2em; }}
+  .roots {{
+    display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
+    margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
+  }}
+  .root-chip {{
+    background: rgba(63, 224, 224, 0.08); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; display: flex; align-items: center; gap: 10px;
+  }}
+  .root-chip.primary {{
+    border-color: var(--cyan); box-shadow: 0 0 12px rgba(63, 224, 224, 0.18);
+  }}
+  .root-val {{
+    font-family: 'JetBrains Mono', monospace; font-size: 1.15em;
+    font-weight: 700; color: var(--cyan);
+  }}
+  .cbtn {{
+    background: transparent; color: var(--slate); border: 1px solid var(--border);
+    border-radius: 4px; padding: 2px 7px; font-size: 10px; cursor: pointer;
+  }}
+  .cbtn:hover {{ color: var(--cyan); border-color: var(--cyan); }}
+  .katex {{ color: var(--text); }}
+</style>
+</head>
+<body>
+<div id="root" class="panel">
+  <div class="hdr"><span>Symbolic Equation Sandbox</span></div>
+  <div class="eq-box" style="color:var(--slate);font-size:13px;">
+    Enter any equation with (), [], or {{}} &mdash; e.g. <code>FV = PV * {{1 + [i/p]}}^[p*n]</code>
+  </div>
+</div>
+<script>
+  function cpx(txt, btn) {{
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.cssText = 'position:fixed;top:-999px;opacity:0;';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    try {{ document.execCommand('copy'); }} catch (e) {{}}
+    document.body.removeChild(ta);
+    const old = btn.textContent; btn.textContent = '✓';
+    setTimeout(() => btn.textContent = old, 1100);
+  }}
+  function setThemeVars(vars) {{
+    const root = document.documentElement.style;
+    for (const [k, v] of Object.entries(vars)) root.setProperty(k, v);
+  }}
+  function renderVarView(p) {{
+    const box = document.getElementById('root');
+    if (p.error) {{
+      box.className = 'panel err';
+      box.innerHTML = `<div class="hdr"><span>Solver Error</span></div>` +
+        `<div style="color:var(--crimson);font-family:monospace;font-size:13px;">${{p.error}}</div>`;
+      return;
+    }}
+    box.className = 'panel';
+    box.innerHTML = '';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'hdr';
+    const left = document.createElement('span');
+    left.textContent = p.subtitle || 'Live Equation Preview';
+    hdr.appendChild(left);
+
+    const right = document.createElement('div');
+    right.style.cssText = 'display:flex;gap:6px;align-items:center;';
+    if (p.badge) {{
+      const b = document.createElement('span');
+      b.className = 'badge'; b.textContent = p.badge;
+      right.appendChild(b);
+    }}
+    if (p.eq_tex) {{
+      const bt = document.createElement('button');
+      bt.className = 'cbtn'; bt.textContent = 'Copy TeX';
+      bt.onclick = () => cpx(p.eq_tex, bt);
+      right.appendChild(bt);
+    }}
+    hdr.appendChild(right);
+    box.appendChild(hdr);
+
+    const eqDiv = document.createElement('div');
+    eqDiv.className = 'eq-box';
+    katex.render(p.eq_tex, eqDiv, {{ displayMode: true, throwOnError: false }});
+    box.appendChild(eqDiv);
+
+    if (p.roots && p.roots.length > 0) {{
+      const row = document.createElement('div');
+      row.className = 'roots';
+      p.roots.forEach(rt => {{
+        const chip = document.createElement('div');
+        chip.className = 'root-chip' + (rt.is_primary ? ' primary' : '');
+        const sym = document.createElement('span');
+        katex.render(`${{p.target_tex}} =`, sym, {{ displayMode: false, throwOnError: false }});
+        const val = document.createElement('span');
+        val.className = 'root-val'; val.textContent = rt.display;
+        const cpBtn = document.createElement('button');
+        cpBtn.className = 'cbtn'; cpBtn.textContent = 'Copy';
+        cpBtn.onclick = () => cpx(rt.raw, cpBtn);
+        chip.appendChild(sym); chip.appendChild(val); chip.appendChild(cpBtn);
+        row.appendChild(chip);
+      }});
+      box.appendChild(row);
+    }}
+  }}
+</script>
+</body>
+</html>"""
+
+def _classify_exact_and_numeric(sym_val: sp.Expr | None, raw, dp: int) -> tuple[str | None, str, str]:
+    """
+    Returns (exact_latex_or_None, formatted_decimal, raw_copy_string).
+    Shows an Exact pill only when the symbolic form carries genuine structure
+    beyond a bare integer (e.g. fractions, pi, sqrt, e, logs, complex).
+    """
+    if isinstance(raw, complex):
+        sign = "+" if raw.imag >= 0 else "-"
+        formatted = f"{raw.real:,.{dp}f} {sign} {abs(raw.imag):,.{dp}f}i"
+        raw_str = str(raw)
+    else:
+        try:
+            formatted = f"{float(raw):,.{dp}f}"
+        except Exception:
+            formatted = str(raw)
+        raw_str = str(raw).rstrip("0").rstrip(".") if "." in str(raw) else str(raw)
+        if raw_str in ("", "-0"):
+            raw_str = "0"
+
+    if sym_val is None:
+        return None, formatted, raw_str
+
+    show_exact = False
+    if sym_val.has(sp.pi, sp.E, sp.I, sp.log, sp.sin, sp.cos, sp.tan, sp.gamma):
+        show_exact = True
+    elif isinstance(sym_val, sp.Rational) and sym_val.q != 1:
+        q = int(sym_val.q)
+        while q % 2 == 0:
+            q //= 2
+        while q % 5 == 0:
+            q //= 5
+        show_exact = (q != 1) or (len(str(sym_val.q)) <= 4)
+    elif sym_val.atoms(sp.Pow):
+        show_exact = True
+
+    return (sp.latex(sym_val) if show_exact else None), formatted, raw_str
+
+def _build_calc_katex_shell(cp_dict: dict) -> str:
+    """Persistent, theme-reactive KaTeX calculation tape shell for Quick Calc."""
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<style>
+  :root {{
+    --bg: {cp_dict['C_BLACK']};
+    --card: {cp_dict['C_DARKER_BG']};
+    --card-hi: {cp_dict['C_BG_1A1A1A']};
+    --border: {cp_dict['C_BORDER_333']};
+    --text: {cp_dict['C_WHITE']};
+    --slate: {cp_dict['C_SLATE']};
+    --cyan: {cp_dict['C_CYAN']};
+    --purple: {cp_dict['C_PURPLE']};
+    --emerald: {cp_dict['C_EMERALD']};
+    --crimson: {cp_dict['C_CRIMSON']};
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    background: var(--bg); color: var(--text);
+    font-family: 'Inter', 'Segoe UI', sans-serif;
+    padding: 14px 16px; min-height: 100vh;
+  }}
+  #empty {{
+    height: 82vh; display: flex; flex-direction: column;
+    justify-content: center; align-items: center; gap: 8px;
+    color: var(--slate); text-align: center;
+  }}
+  #empty .glyph {{ font-size: 2.2em; color: var(--cyan); opacity: 0.7; }}
+  #tape {{ display: flex; flex-direction: column; gap: 12px; }}
+  .entry {{
+    background: linear-gradient(135deg, var(--card) 0%, var(--card-hi) 100%);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--cyan);
+    border-radius: 10px;
+    padding: 14px 18px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  }}
+  .entry.error {{ border-left-color: var(--crimson); }}
+  .meta-row {{
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 10px; font-size: 11px; color: var(--slate);
+    text-transform: uppercase; letter-spacing: 0.08em;
+  }}
+  .actions {{ display: flex; gap: 6px; }}
+  .act-btn {{
+    background: transparent; color: var(--slate);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 2px 8px; font-size: 10px; cursor: pointer;
+    font-family: 'JetBrains Mono', monospace;
+  }}
+  .act-btn:hover {{ color: var(--cyan); border-color: var(--cyan); }}
+  .expr-line {{
+    font-size: 1.15em; padding: 6px 0 10px 0;
+    border-bottom: 1px dashed var(--border);
+    overflow-x: auto; text-align: left;
+  }}
+  .res-row {{
+    display: flex; align-items: baseline; justify-content: space-between;
+    flex-wrap: wrap; gap: 12px; padding-top: 10px;
+  }}
+  .exact-pill {{
+    display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(63, 224, 224, 0.09);
+    border: 1px solid rgba(63, 224, 224, 0.35);
+    border-radius: 6px; padding: 4px 10px; color: var(--cyan);
+    font-size: 1.05em;
+  }}
+  .exact-tag {{
+    font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--slate); font-weight: 700;
+  }}
+  .hero-num {{
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 1.45em; font-weight: 700; color: var(--emerald);
+    margin-left: auto;
+  }}
+  .katex {{ color: var(--text); }}
+  .exact-pill .katex {{ color: var(--cyan); }}
+</style>
+</head>
+<body>
+<div id="empty">
+  <div class="glyph">&sum;</div>
+  <div style="font-size:14px;font-weight:600;color:var(--text);">Symbolic LaTeX Tape Ready</div>
+  <div style="font-size:12px;">Supports (), [], {{}}, &pi;, &radic;, !, %, and chained Ans.</div>
+</div>
+<div id="tape"></div>
+<script>
+  function cpx(txt, btn) {{
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.cssText = 'position:fixed;top:-999px;opacity:0;';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    let ok = false; try {{ ok = document.execCommand('copy'); }} catch (e) {{}}
+    document.body.removeChild(ta);
+    const old = btn.textContent;
+    btn.textContent = ok ? '✓ Copied' : '✖ Err';
+    setTimeout(() => btn.textContent = old, 1200);
+  }}
+
+  function setThemeVars(vars) {{
+    const root = document.documentElement.style;
+    for (const [k, v] of Object.entries(vars)) root.setProperty(k, v);
+  }}
+
+  function clearTape() {{
+    document.getElementById('tape').innerHTML = '';
+    document.getElementById('empty').style.display = 'flex';
+  }}
+
+  function appendCalcCard(p) {{
+    document.getElementById('empty').style.display = 'none';
+    const tape = document.getElementById('tape');
+    const card = document.createElement('div');
+    card.className = 'entry' + (p.error ? ' error' : '');
+
+    if (p.error) {{
+      card.innerHTML =
+        `<div class="meta-row"><span>#${{p.idx}} &middot; Parse / Eval Error</span></div>` +
+        `<div style="color:var(--crimson);font-family:monospace;font-size:13px;">${{p.error}}</div>`;
+      tape.appendChild(card);
+      window.scrollTo(0, document.body.scrollHeight);
+      return;
+    }}
+
+    const meta = document.createElement('div');
+    meta.className = 'meta-row';
+    meta.innerHTML = `<span>#${{p.idx}} &middot; ${{p.timestamp}}</span>`;
+    const acts = document.createElement('div');
+    acts.className = 'actions';
+
+    const btnVal = document.createElement('button');
+    btnVal.className = 'act-btn'; btnVal.textContent = 'Copy Val';
+    btnVal.onclick = () => cpx(p.raw_val, btnVal);
+
+    const btnTex = document.createElement('button');
+    btnTex.className = 'act-btn'; btnTex.textContent = 'Copy TeX';
+    const fullTex = p.exact_tex ? `${{p.in_tex}} = ${{p.exact_tex}} \\approx ${{p.formatted}}` : `${{p.in_tex}} = ${{p.formatted}}`;
+    btnTex.onclick = () => cpx(fullTex, btnTex);
+
+    acts.appendChild(btnVal); acts.appendChild(btnTex);
+    meta.appendChild(acts);
+    card.appendChild(meta);
+
+    const exprDiv = document.createElement('div');
+    exprDiv.className = 'expr-line';
+    try {{
+      katex.render(p.in_tex, exprDiv, {{ displayMode: true, throwOnError: false }});
+    }} catch (e) {{
+      exprDiv.textContent = p.raw_expr;
+    }}
+    card.appendChild(exprDiv);
+
+    const resRow = document.createElement('div');
+    resRow.className = 'res-row';
+
+    if (p.exact_tex) {{
+      const pill = document.createElement('div');
+      pill.className = 'exact-pill';
+      const tag = document.createElement('span');
+      tag.className = 'exact-tag'; tag.textContent = 'Exact';
+      const mathSpan = document.createElement('span');
+      katex.render(p.exact_tex, mathSpan, {{ displayMode: false, throwOnError: false }});
+      pill.appendChild(tag); pill.appendChild(mathSpan);
+      resRow.appendChild(pill);
+    }}
+
+    const hero = document.createElement('div');
+    hero.className = 'hero-num';
+    hero.textContent = (p.exact_tex ? '≈ ' : '= ') + p.formatted;
+    resRow.appendChild(hero);
+    card.appendChild(resRow);
+
+    tape.appendChild(card);
+    window.scrollTo(0, document.body.scrollHeight);
+  }}
+</script>
+</body>
+</html>"""
 # ─────────────────────────────────────────────────────────────────────────────
 # Main GUI
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1972,40 +2666,40 @@ class ArgentumGUI(QMainWindow):
         self.tabs.addTab(self.init_date_time_tab(), "Date / Time")  # 5
         self.tabs.addTab(self.init_history_tab(), "History")  # 6
 
-        # Visuals (lazy) - placeholder until first visit
-        vis_ph = QWidget()
-        self.tabs.addTab(vis_ph, "Visuals")  # 7
+        # Visuals (lazy)
+        self.tabs.addTab(QWidget(), "Visuals")  # 7
 
-        # Annuity (Shifted from index 9 to 8)
+        # Annuity
         self.tabs.addTab(self.init_annuity_tab(), "Annuity")  # 8
 
-        # Loan (Shifted from index 10 to 9, lazy placeholder)
-        loan_ph = QWidget()
-        self.tabs.addTab(loan_ph, "Loan Engine")  # 9
+        # Loan Engine (lazy)
+        self.tabs.addTab(QWidget(), "Loan Engine")  # 9
 
-        self.tabs.addTab(self.init_admin_tab(), "Admin")  # 10
-        self.tabs.addTab(self.init_settings_tab(), "Settings")  # 11
-        self.tabs.addTab(self.init_aesthetics_tab(), "Aesthetics")  # 12
-        self.tabs.addTab(self.init_formulas_tab(), "📖 Formulas")  # 13
-        self.tabs.addTab(self.init_help_tab(), "Help")  # 14
+        # Sheet Engine (lazy)
+        self.tabs.addTab(QWidget(), "Sheet")  # 10
+
+        self.tabs.addTab(self.init_admin_tab(), "Admin")  # 11
+        self.tabs.addTab(self.init_settings_tab(), "Settings")  # 12
+        self.tabs.addTab(self.init_aesthetics_tab(), "Aesthetics")  # 13
+        self.tabs.addTab(self.init_formulas_tab(), "📖 Formulas")  # 14
+        self.tabs.addTab(self.init_help_tab(), "Help")  # 15
 
         self._apply_tab_colours()
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
     def _apply_tab_colours(self):
-        # Adjusted for consolidated 14-tab layout mapping
+        # 1-based nth-child indices for the 16-tab layout
         self.tabs.tabBar().setStyleSheet(f"""
             QTabBar::tab:nth-child(8)  {{ background-color:{cp['C_EMERALD']}; color:{cp['C_BLACK']}; }}
             QTabBar::tab:nth-child(9)  {{ background-color:{cp['C_ROYAL_BLUE']}; color:{cp['C_WHITE']}; }}
             QTabBar::tab:nth-child(10) {{ background-color:{cp['C_PURPLE']}; color:{cp['C_WHITE']}; }}
-            QTabBar::tab:nth-child(11) {{ background-color:{cp['C_BOLD_CYAN']}; color:{cp['C_BLACK']}; }}
-            QTabBar::tab:nth-child(12) {{ background-color:{cp['C_SLATE']}; color:{cp['C_WHITE']}; }}
-            QTabBar::tab:nth-child(13) {{ background-color:{cp['C_CYAN']}; color:{cp['C_BLACK']}; }}
-            QTabBar::tab:nth-child(14) {{ background-color:{cp['C_POLICE']}; color:{cp['C_WHITE']}; }}
-            QTabBar::tab:nth-child(15) {{ background-color:{cp['C_CRIMSON']}; color:{cp['C_WHITE']}; }}
+            QTabBar::tab:nth-child(11) {{ background-color:{cp['C_ORCHID']}; color:{cp['C_WHITE']}; }}
+            QTabBar::tab:nth-child(12) {{ background-color:{cp['C_BOLD_CYAN']}; color:{cp['C_BLACK']}; }}
+            QTabBar::tab:nth-child(13) {{ background-color:{cp['C_SLATE']}; color:{cp['C_WHITE']}; }}
+            QTabBar::tab:nth-child(14) {{ background-color:{cp['C_CYAN']}; color:{cp['C_BLACK']}; }}
+            QTabBar::tab:nth-child(15) {{ background-color:{cp['C_POLICE']}; color:{cp['C_WHITE']}; }}
+            QTabBar::tab:nth-child(16) {{ background-color:{cp['C_CRIMSON']}; color:{cp['C_WHITE']}; }}
         """)
-
-    # ── lazy tab builder ──────────────────────────────────────────────────────
 
     def on_tab_changed(self, index: int):
         match (self._switching_tab, index, index in self._built_tabs):
@@ -2028,17 +2722,23 @@ class ArgentumGUI(QMainWindow):
                 self.tabs.setCurrentIndex(9)
                 self._switching_tab = False
 
-            case (False, 12, _):
+            case (False, 10, False):
                 self._switching_tab = True
-                self.tabs.removeTab(12)
-                self.tabs.insertTab(12, self.init_aesthetics_tab(), "Aesthetics")
-                self.tabs.setCurrentIndex(12)
+                self.tabs.removeTab(10)
+                self.tabs.insertTab(10, self.init_sheet_tab(), "Sheet")
+                self._built_tabs.add(10)
+                self.tabs.setCurrentIndex(10)
+                self._switching_tab = False
+
+            case (False, 13, _):
+                self._switching_tab = True
+                self.tabs.removeTab(13)
+                self.tabs.insertTab(13, self.init_aesthetics_tab(), "Aesthetics")
+                self.tabs.setCurrentIndex(13)
                 self._switching_tab = False
 
             case _:
                 pass
-
-    # ── keyboard shortcuts ────────────────────────────────────────────────────
 
     def setup_shortcuts(self):
         QShortcut(QKeySequence(f"{shortcut_key}+Q"), self, self.close)
@@ -2050,13 +2750,14 @@ class ArgentumGUI(QMainWindow):
             QShortcut(QKeySequence(f"{shortcut_key}+{i}"), self,
                       lambda idx=(i - 1): self.tabs.setCurrentIndex(idx))
 
-        QShortcut(QKeySequence(f"{shortcut_key}+M"), self, lambda: self.tabs.setCurrentIndex(8))
-        QShortcut(QKeySequence(f"{shortcut_key}+L"), self, lambda: self.tabs.setCurrentIndex(9))
-        QShortcut(QKeySequence(f"{shortcut_key}+="), self, lambda: self.tabs.setCurrentIndex(10))
-        QShortcut(QKeySequence(f"{shortcut_key}+S"), self, lambda: self.tabs.setCurrentIndex(11))
-        QShortcut(QKeySequence(f"{shortcut_key}+A"), self, lambda: self.tabs.setCurrentIndex(12))
-        QShortcut(QKeySequence(f"{shortcut_key}+F"), self, lambda: self.tabs.setCurrentIndex(13))  # Formulas
-        QShortcut(QKeySequence(f"{shortcut_key}+H"), self, lambda: self.tabs.setCurrentIndex(14))  # Help
+        QShortcut(QKeySequence(f"{shortcut_key}+M"), self, lambda: self.tabs.setCurrentIndex(8))  # Annuity
+        QShortcut(QKeySequence(f"{shortcut_key}+L"), self, lambda: self.tabs.setCurrentIndex(9))  # Loan Engine
+        QShortcut(QKeySequence(f"{shortcut_key}+G"), self, lambda: self.tabs.setCurrentIndex(10))  # Sheet (Grid)
+        QShortcut(QKeySequence(f"{shortcut_key}+="), self, lambda: self.tabs.setCurrentIndex(11))  # Admin
+        QShortcut(QKeySequence(f"{shortcut_key}+S"), self, lambda: self.tabs.setCurrentIndex(12))  # Settings
+        QShortcut(QKeySequence(f"{shortcut_key}+A"), self, lambda: self.tabs.setCurrentIndex(13))  # Aesthetics
+        QShortcut(QKeySequence(f"{shortcut_key}+F"), self, lambda: self.tabs.setCurrentIndex(14))  # Formulas
+        QShortcut(QKeySequence(f"{shortcut_key}+H"), self, lambda: self.tabs.setCurrentIndex(15))  # Help
 
     def handle_primary_action(self):
         match self.tabs.currentIndex():
@@ -2076,6 +2777,16 @@ class ArgentumGUI(QMainWindow):
                 self.handle_annuity_calculation()
             case 9:
                 self.handle_loan_calculation()
+            case 10:
+                if hasattr(self, "sheet_formula_bar") and self.sheet_formula_bar.hasFocus():
+                    self._commit_sheet_formula_bar()
+                elif hasattr(self, "sheet_view") and self.sheet_view.state() == QAbstractItemView.State.EditingState:
+                    editor = QApplication.focusWidget()
+                    if editor is not None:
+                        self.sheet_view.commitData(editor)
+                        self.sheet_view.closeEditor(
+                            editor, QAbstractItemDelegate.EndEditHint.SubmitModelCache
+                        )
             case _:
                 pass
 
@@ -2125,6 +2836,22 @@ class ArgentumGUI(QMainWindow):
         self.setFont(font)
         QApplication.setFont(font)
 
+        import json
+        _katex_vars = json.dumps({
+            "--bg": cp["C_BLACK"], "--card": cp["C_DARKER_BG"],
+            "--card-hi": cp["C_BG_1A1A1A"], "--border": cp["C_BORDER_333"],
+            "--text": cp["C_WHITE"], "--slate": cp["C_SLATE"],
+            "--cyan": cp["C_CYAN"], "--purple": cp["C_PURPLE"],
+            "--emerald": cp["C_EMERALD"], "--crimson": cp["C_CRIMSON"],
+        })
+        for view in (getattr(self, "calc_latex_view", None),
+                     getattr(self, "var_display", None)):
+            if view is not None:
+                view.page().setBackgroundColor(QColor(cp["C_BLACK"]))
+                view.page().runJavaScript(
+                    f"if (typeof setThemeVars==='function') setThemeVars({_katex_vars});"
+                )
+
     # ═════════════════════════════════════════════════════════════════════════
     # TAB 0 - Quick Calculator
     # ═════════════════════════════════════════════════════════════════════════
@@ -2155,15 +2882,19 @@ class ArgentumGUI(QMainWindow):
         self.calc_display.setReadOnly(True)
         self.calc_display.setFont(QFont("Fira Code", 12))
         self.calc_display.setStyleSheet(
-            f"background-color:{cp['C_BLACK']}; border:1px solid {cp['C_BORDER_333']};")
+            f"background-color:{cp['C_BLACK']}; border:1px solid {cp['C_BORDER_333']};"
+        )
         self.highlighter = ArgentumHighlighter(self.calc_display.document())
         self.calc_stack.addWidget(self.calc_display)
 
-        # Page 1 - LaTeX
+        # Page 1 - LaTeX  [SWAP 1]
         self.calc_latex_view = QWebEngineView()
+        self.calc_latex_view.page().setBackgroundColor(QColor(cp["C_BLACK"]))
         self.calc_latex_view.setStyleSheet(
-            f"background-color:{cp['C_BLACK']}; border:1px solid {cp['C_BORDER_333']};")
-        self.calc_latex_view.setHtml(self._latex_placeholder())
+            f"background-color:{cp['C_BLACK']}; border:1px solid {cp['C_BORDER_333']};"
+        )
+        self.calc_latex_view.setHtml(_build_calc_katex_shell(cp))
+        self._calc_tape_count = 0
         self.calc_stack.addWidget(self.calc_latex_view)
 
         layout.addWidget(self.calc_stack)
@@ -2176,7 +2907,8 @@ class ArgentumGUI(QMainWindow):
         sym_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sym_scroll.setStyleSheet(
             f"QScrollArea{{background:{cp['C_DARKER_BG']};border:none;"
-            f"border-bottom:1px solid {cp['C_BORDER_333']};}}")
+            f"border-bottom:1px solid {cp['C_BORDER_333']};}}"
+        )
         sym_container = QWidget()
         sym_row = QHBoxLayout(sym_container)
         sym_row.setContentsMargins(4, 2, 4, 2)
@@ -2191,11 +2923,14 @@ class ArgentumGUI(QMainWindow):
             _gl = QLabel(_grp)
             _gl.setStyleSheet(f"color:{cp['C_DIMMED']};font-size:9px;padding:0 2px;")
             sym_row.addWidget(_gl)
-            for _disp, _ins in _syms:
+            # [SWAP 2]
+            for _disp, _ins, _back in _syms:
                 _b = QPushButton(_disp)
                 _b.setStyleSheet(_SB)
                 _b.setToolTip(_ins)
-                _b.clicked.connect(lambda _c=False, _t=_ins: self._insert_into_calc(_t))
+                _b.clicked.connect(
+                    lambda _c=False, _t=_ins, _bk=_back: self._insert_into_calc(_t, _bk)
+                )
                 sym_row.addWidget(_b)
             _sep = QLabel()
             _sep.setFixedWidth(1)
@@ -2208,7 +2943,8 @@ class ArgentumGUI(QMainWindow):
         # Input
         self.calc_input = QLineEdit()
         self.calc_input.setPlaceholderText(
-            "Enter expression…  e.g. 2^10, 5²")
+            "Enter expression…  e.g. [3+5][4+7], 2π, 5!, 50%^2, Ans*2"
+        )
         self.calc_input.setFont(QFont("Fira Code", 12))
         self.calc_input.returnPressed.connect(self.handle_calculation)
         layout.addWidget(self.calc_input)
@@ -2227,7 +2963,7 @@ class ArgentumGUI(QMainWindow):
 
         clear_logs_btn = QPushButton("Clear Logs")
         clear_logs_btn.setObjectName("Destructive")
-        clear_logs_btn.clicked.connect(lambda: self.calc_display.clear())
+        clear_logs_btn.clicked.connect(self._clear_calc_logs)  # [SWAP 3]
 
         ctrl.addWidget(calc_btn, 2)
         ctrl.addWidget(copy_btn, 1)
@@ -2236,58 +2972,50 @@ class ArgentumGUI(QMainWindow):
         layout.addLayout(ctrl)
         return widget
 
-    def _latex_placeholder(self) -> str:
-        return (f"<html><body style='background:{cp['C_BLACK']};color:{cp['C_SLATE']};"
-                f"display:flex;justify-content:center;align-items:center;height:100vh;"
-                f"font-family:sans-serif;'><h3>Enter an expression and press Calculate</h3>"
-                f"</body></html>")
+    def _clear_calc_logs(self):
+        self.calc_display.clear()
+        self._calc_tape_count = 0
+        self.calc_latex_view.page().runJavaScript("clearTape();")
 
     def _on_calc_mode_changed(self, idx: int):
         self.calc_stack.setCurrentIndex(idx)
 
     def handle_calculation(self):
+        import json
         expr = self.calc_input.text().strip()
-        match expr:
-            case "":
-                return
-            case _:
-                pass
+        if not expr:
+            return
+
+        extra = {}
+        if getattr(self, "last_result_raw", ""):
+            extra["Ans"] = self.last_result_raw
 
         try:
-            raw = self.engine.evaluate(expr)
-            dp  = self.calc_round.value()
-
-            # Format result
-            match isinstance(raw, complex):
-                case True:
-                    formatted = f"{raw.real:,.{dp}f} + {raw.imag:,.{dp}f}j" \
-                                if raw.imag != 0 else f"{raw.real:,.{dp}f}"
-                case False:
-                    try:
-                        formatted = f"{float(raw):,.{dp}f}"
-                    except Exception:
-                        formatted = str(raw)
-            # ... existing formatting logic above ...
+            sym_val, raw = self.engine.evaluator.evaluate_symbolic_and_numeric(
+                expr, extra_vars=extra
+            )
+            dp = self.calc_round.value()
+            exact_tex, formatted, raw_str = _classify_exact_and_numeric(sym_val, raw, dp)
 
             self.last_result = formatted
+            self.last_result_raw = raw_str
+            self._calc_tape_count += 1
 
-            # ADD THIS LINE HERE: Cache the unrounded raw string output
-            self.last_result_raw = str(raw)
+            # Render to BOTH Standard log and LaTeX tape so mode-switching stays synchronized
+            self._render_calc_standard(expr, formatted)
+            self._render_calc_latex(expr, exact_tex, formatted, raw_str)
 
-            match self.calc_mode.currentText():
-                case "LaTeX":
-                    self._render_calc_latex(expr, raw, formatted)
-                case _:
-                    self._render_calc_standard(expr, formatted)
-
-            self.db.log_calculation("Quick Calc", "Calculator", expr, raw)
+            self.db.log_calculation("Quick Calc", "Calculator", expr, raw_str)
             self.calc_input.clear()
 
         except Exception as e:
+            self._calc_tape_count += 1
             self.calc_display.insertHtml(
                 f"<div style='color:{cp['C_CRIMSON']};margin-top:5px;'>"
-                f"<b>[!] Error:</b> {e}</div>")
-            self.calc_display.insertHtml(_section_divider_html())
+                f"<b>[!] Error:</b> {e}</div>" + _section_divider_html()
+            )
+            err_payload = json.dumps({"idx": self._calc_tape_count, "error": str(e)})
+            self.calc_latex_view.page().runJavaScript(f"appendCalcCard({err_payload});")
 
     def _render_calc_standard(self, expr: str, formatted: str):
         self.calc_display.insertHtml(
@@ -2301,48 +3029,27 @@ class ArgentumGUI(QMainWindow):
         self.calc_display.setTextCursor(cursor)
         self._animate_result(formatted)
 
-    def _render_calc_latex(self, expr: str, raw, formatted: str):
-        expr_clean = expr.replace("^", "**").replace("%", "*0.01")
-        # Input card: preserve the original expression structure (don't evaluate)
+    def _render_calc_latex(self, expr: str, exact_tex: str | None, formatted: str, raw_str: str):
+        import json
         try:
-            sym_input = sp.parse_expr(expr_clean, evaluate=False)
-            latex_in  = sp.latex(sym_input)
+            sym_in = self.engine.evaluator.parse_symbolic(expr, evaluate=False, mode="calc")
+            in_tex = sp.latex(sym_in)
         except Exception:
-            try:
-                latex_in = sp.latex(sp.sympify(expr_clean))
-            except Exception:
-                latex_in = expr.replace("<", "&lt;").replace(">", "&gt;")
-        # Result card: use the pre-evaluated raw value from the engine
-        try:
-            sym_result = sp.sympify(str(raw))
-            latex_out  = sp.latex(sp.N(sym_result) if sym_result.is_number else sym_result)
-        except Exception:
-            latex_out = str(formatted).replace("<", "&lt;").replace(">", "&gt;")
+            in_tex = expr.replace("\\", "\\\\")
 
-        html = f"""<html>
-<head>
-<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
-<style>
-  body{{background:{cp['C_BLACK']};color:{cp['C_WHITE']};font-family:sans-serif;
-       padding:20px;display:flex;flex-direction:column;gap:16px;}}
-  .card{{background:{cp['C_DARKER_BG']};border:1px solid {cp['C_BORDER_333']};
-         border-radius:8px;padding:16px;text-align:center;}}
-  .label{{color:{cp['C_SLATE']};font-size:.8em;margin-bottom:6px;}}
-  .result{{color:{cp['C_CYAN']};font-size:1.4em;font-weight:bold;}}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="label">Input</div>
-    <div>\\[ {latex_in} \\]</div>
-  </div>
-  <div class="card">
-    <div class="label">Result</div>
-    <div class="result">\\( {latex_out} \\)</div>
-    <div style="color:{cp['C_PURPLE']};margin-top:8px;">{formatted}</div>
-  </div>
-</body></html>"""
-        self.calc_latex_view.setHtml(html)
+        payload = {
+            "idx": self._calc_tape_count,
+            "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+            "raw_expr": expr,
+            "in_tex": in_tex,
+            "exact_tex": exact_tex,
+            "formatted": formatted,
+            "raw_val": raw_str,
+            "error": None,
+        }
+        self.calc_latex_view.page().runJavaScript(
+            f"appendCalcCard({json.dumps(payload)});"
+        )
 
     def _animate_result(self, text: str):
         self._typing_text = text
@@ -2386,25 +3093,61 @@ class ArgentumGUI(QMainWindow):
     # TAB 1 - Variable Calculator (Formula Solver)
     # ═════════════════════════════════════════════════════════════════════════
 
+
     def init_variable_calc_tab(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
+        layout.setSpacing(8)
 
-        # LaTeX display
+        # Persistent zero-reload KaTeX display
         self.var_display = QWebEngineView()
-        self.var_display.setFixedHeight(180)
-        self.var_display.setZoomFactor(1.2)
+        self.var_display.page().setBackgroundColor(QColor(cp["C_BLACK"]))
+        self.var_display.setFixedHeight(210)
+        self.var_display.setHtml(_build_var_katex_shell(cp))
         layout.addWidget(self.var_display)
+
+        # Mini bracket & symbol toolbar (wraps highlighted selection)
+        tb = QHBoxLayout()
+        tb.setSpacing(4)
+        _VB = (
+            f"QPushButton{{background:{cp['C_BG_1A1A1A']};color:{cp['C_WHITE']};"
+            f"border:1px solid {cp['C_BORDER_333']};border-radius:4px;"
+            f"padding:2px 8px;font-size:11px;min-width:30px;max-height:24px;}}"
+            f"QPushButton:hover{{background:{cp['C_BORDER_333']};color:{cp['C_CYAN']};}}"
+        )
+        for lbl, ins, back in [
+            ("( )", "()", 1), ("[ ]", "[]", 1), ("{ }", "{}", 1),
+            ("=", " = ", 0), ("xⁿ", "^", 0), ("√", "sqrt()", 1),
+            ("ln", "ln()", 1), ("eˣ", "exp()", 1), ("π", "π", 0),
+        ]:
+            b = QPushButton(lbl)
+            b.setStyleSheet(_VB)
+            b.clicked.connect(
+                lambda _c=False, _t=ins, _bk=back: self._insert_into_formula(_t, _bk)
+            )
+            tb.addWidget(b)
+        tb.addStretch()
+
+        self.var_status_pill = QLabel("Ready")
+        self.var_status_pill.setStyleSheet(
+            f"color:{cp['C_SLATE']};font-size:11px;font-weight:bold;"
+            f"padding:2px 8px;border:1px solid {cp['C_BORDER_333']};border-radius:4px;"
+        )
+        tb.addWidget(self.var_status_pill)
+        layout.addLayout(tb)
 
         # Formula input row
         fm = QHBoxLayout()
         self.formula_input = QLineEdit()
+        self.formula_input.setFont(QFont("Fira Code", 11))
         self.formula_input.setPlaceholderText(
-            "e.g.  FV - PV * (1+r)^n = 0  [= 0 is silent]")
+            "e.g.  FV = PV * {1 + [i/p]}^[p*n]   or   FV - PV*[1+r]^n"
+        )
         save_btn = QPushButton("💾 Save")
-        save_btn.setFixedWidth(80)
+        save_btn.setFixedWidth(84)
         save_btn.setStyleSheet(
-            cb['emerald']['shaded']['normal'] + f" color:{cp['C_BLACK']};")
+            cb["emerald"]["shaded"]["normal"] + f" color:{cp['C_BLACK']};"
+        )
         save_btn.clicked.connect(self.save_custom_formula)
         fm.addWidget(self.formula_input)
         fm.addWidget(save_btn)
@@ -2414,41 +3157,271 @@ class ArgentumGUI(QMainWindow):
         sf = QHBoxLayout()
         self.saved_formulas_list = QComboBox()
         self.refresh_formula_list()
-        self.saved_formulas_list.currentIndexChanged.connect(
-            self.load_selected_formula)
+        self.saved_formulas_list.currentIndexChanged.connect(self.load_selected_formula)
         del_f = QPushButton("✖ Delete")
-        del_f.setFixedWidth(80)
+        del_f.setFixedWidth(84)
         del_f.setObjectName("Destructive")
         del_f.clicked.connect(self.delete_custom_formula)
+        clear_vals_btn = QPushButton("Clear Values")
+        clear_vals_btn.setFixedWidth(105)
+        clear_vals_btn.clicked.connect(self._clear_variable_values)
         sf.addWidget(QLabel("Saved Formulas:"))
-        sf.addWidget(self.saved_formulas_list)
+        sf.addWidget(self.saved_formulas_list, 1)
+        sf.addWidget(clear_vals_btn)
         sf.addWidget(del_f)
         layout.addLayout(sf)
 
-        # Variable inputs
-        self.var_inputs_container = QWidget()
-        self.var_inputs_layout    = QGridLayout(self.var_inputs_container)
+        # Dynamic variable input grid
+        self.var_inputs_container = QFrame()
+        self.var_inputs_container.setStyleSheet(
+            f"QFrame{{background:{cp['C_DARKER_BG']};"
+            f"border:1px solid {cp['C_BORDER_333']};border-radius:8px;padding:6px;}}"
+        )
+        self.var_inputs_layout = QGridLayout(self.var_inputs_container)
+        self.var_inputs_layout.setSpacing(8)
         layout.addWidget(self.var_inputs_container)
 
         # Solve controls
         sc = QHBoxLayout()
-        self.solve_target    = QComboBox()
-        self.precision_mode  = QComboBox()
-        self.precision_mode.addItems(
-            ["Standard Solve", "High Precision (Heavy Duty)"])
-        solve_btn = QPushButton("Solve")
+        self.solve_target = QComboBox()
+        self.solve_target.currentTextChanged.connect(self._highlight_target_var)
+
+        self.var_fmt_mode = QComboBox()
+        self.var_fmt_mode.addItems(["Format: Auto", "Decimal", "Percent (%)", "Currency (R)"])
+        self.var_fmt_mode.setFixedWidth(135)
+
+        self.precision_mode = QComboBox()
+        self.precision_mode.addItems(["Auto Multi-Stage", "Force Numeric Scan"])
+        self.precision_mode.setFixedWidth(160)
+
+        solve_btn = QPushButton("⚡ Solve")
         solve_btn.clicked.connect(self.handle_variable_calculation)
 
         round_widget, self.var_round = _make_round_row(6)
         sc.addWidget(QLabel("Target:"))
         sc.addWidget(self.solve_target)
+        sc.addWidget(self.var_fmt_mode)
         sc.addWidget(self.precision_mode)
-        sc.addWidget(solve_btn)
+        sc.addWidget(solve_btn, 1)
         sc.addWidget(round_widget)
         layout.addLayout(sc)
+        layout.addStretch()
 
-        self.formula_input.textChanged.connect(self.update_variable_inputs)
+        self.var_line_edits: dict[str, QLineEdit] = {}
+        self.current_vars: list[str] = []
+
+        # 200 ms debounce prevents WebEngine spam & widget thrashing mid-keystroke
+        self._var_debounce = QTimer(self)
+        self._var_debounce.setSingleShot(True)
+        self._var_debounce.setInterval(200)
+        self._var_debounce.timeout.connect(self.update_variable_inputs)
+        self.formula_input.textChanged.connect(self._on_formula_text_changed)
         return widget
+
+    def _insert_into_formula(self, text: str, backstep: int = 0):
+        inp = self.formula_input
+        if inp.hasSelectedText() and backstep > 0:
+            sel = inp.selectedText()
+            start = inp.selectionStart()
+            cur = inp.text()
+            prefix, suffix = text[:-backstep], text[-backstep:]
+            inp.setText(cur[:start] + prefix + sel + suffix + cur[start + len(sel):])
+            inp.setCursorPosition(start + len(prefix) + len(sel) + len(suffix))
+        else:
+            pos = inp.cursorPosition()
+            cur = inp.text()
+            inp.setText(cur[:pos] + text + cur[pos:])
+            inp.setCursorPosition(pos + len(text) - backstep)
+        inp.setFocus()
+
+    def _clear_variable_values(self):
+        for le in self.var_line_edits.values():
+            le.clear()
+
+    def _on_formula_text_changed(self):
+        from Main_files.utilities.utils import validate_brackets
+        txt = self.formula_input.text().strip()
+        if not txt:
+            self.var_status_pill.setText("Ready")
+            self.var_status_pill.setStyleSheet(
+                f"color:{cp['C_SLATE']};font-size:11px;padding:2px 8px;"
+                f"border:1px solid {cp['C_BORDER_333']};border-radius:4px;"
+            )
+            self._var_debounce.stop()
+            return
+        ok, msg, _ = validate_brackets(txt)
+        if not ok:
+            self.var_status_pill.setText(f"✖ {msg}")
+            self.var_status_pill.setStyleSheet(
+                f"color:{cp['C_CRIMSON']};font-size:11px;font-weight:bold;padding:2px 8px;"
+                f"border:1px solid {cp['C_CRIMSON']};border-radius:4px;"
+            )
+            self._var_debounce.stop()
+            return
+        self._var_debounce.start()
+
+    def _highlight_target_var(self, target: str):
+        for var, le in self.var_line_edits.items():
+            if var == target:
+                le.setPlaceholderText("TARGET (?) — solved")
+                le.setStyleSheet(
+                    f"background:{cp['C_DARKEST_BG']};border:1px dashed {cp['C_CYAN']};"
+                    f"color:{cp['C_CYAN']};border-radius:4px;padding:6px;"
+                )
+            else:
+                le.setPlaceholderText("Value or expr (e.g. 12/100)")
+                le.setStyleSheet("")
+
+    def update_variable_inputs(self):
+        import json
+        formula = self.formula_input.text().strip()
+        if not formula:
+            return
+        try:
+            lhs, rhs = self.engine.evaluator.parse_equation_parts(
+                formula, evaluate=False, mode="variable"
+            )
+            combined = sp.Add(lhs, -rhs, evaluate=False) if rhs is not None else lhs
+            new_vars = sorted(str(s) for s in combined.free_symbols)
+
+            eq_tex = (
+                f"{sp.latex(lhs)} = {sp.latex(rhs)}"
+                if rhs is not None
+                else f"{sp.latex(lhs)} = 0"
+            )
+            self.var_display.page().runJavaScript(
+                f"renderVarView({json.dumps({'eq_tex': eq_tex, 'subtitle': 'Live Equation Preview', 'roots': []})});"
+            )
+            self.var_status_pill.setText(f"✓ Valid · {len(new_vars)} vars")
+            self.var_status_pill.setStyleSheet(
+                f"color:{cp['C_EMERALD']};font-size:11px;font-weight:bold;padding:2px 8px;"
+                f"border:1px solid {cp['C_EMERALD']};border-radius:4px;"
+            )
+
+            # Snapshot existing typed values & target BEFORE touching the grid
+            saved_vals = {k: le.text() for k, le in self.var_line_edits.items()}
+            prev_target = self.solve_target.currentText()
+
+            if new_vars != self.current_vars:
+                for i in reversed(range(self.var_inputs_layout.count())):
+                    w = self.var_inputs_layout.itemAt(i).widget()
+                    if w:
+                        w.setParent(None)
+                        w.deleteLater()
+
+                self.current_vars = new_vars
+                self.var_line_edits = {}
+                self.solve_target.blockSignals(True)
+                self.solve_target.clear()
+                for idx, var in enumerate(new_vars):
+                    lbl = QLabel(f"{var}:")
+                    lbl.setStyleSheet(f"color:{cp['C_CYAN']};font-weight:bold;border:none;")
+                    le = QLineEdit()
+                    le.setText(saved_vals.get(var, ""))
+                    le.returnPressed.connect(self.handle_variable_calculation)
+                    self.var_inputs_layout.addWidget(lbl, idx // 3, (idx % 3) * 2)
+                    self.var_inputs_layout.addWidget(le, idx // 3, (idx % 3) * 2 + 1)
+                    self.var_line_edits[var] = le
+                    self.solve_target.addItem(var)
+
+                if prev_target in new_vars:
+                    self.solve_target.setCurrentText(prev_target)
+                self.solve_target.blockSignals(False)
+                self._highlight_target_var(self.solve_target.currentText())
+
+        except Exception as e:
+            # Preserve existing variable inputs on transient parse error
+            self.var_status_pill.setText(f"✖ {str(e)[:48]}")
+            self.var_status_pill.setStyleSheet(
+                f"color:{cp['C_CRIMSON']};font-size:11px;font-weight:bold;padding:2px 8px;"
+                f"border:1px solid {cp['C_CRIMSON']};border-radius:4px;"
+            )
+
+    def handle_variable_calculation(self):
+        import json
+        formula = self.formula_input.text().strip()
+        if not formula or not self.current_vars:
+            return
+
+        # Auto-target when exactly one variable box is left blank or marked '?'
+        blanks = [
+            v for v, le in self.var_line_edits.items()
+            if le.text().strip() in ("", "?")
+        ]
+        if len(blanks) == 1:
+            target = blanks[0]
+            self.solve_target.setCurrentText(target)
+        else:
+            target = self.solve_target.currentText()
+        if not target:
+            return
+
+        try:
+            knowns = {}
+            for var, le in self.var_line_edits.items():
+                if var != target:
+                    raw_txt = le.text().strip()
+                    if raw_txt in ("", "?"):
+                        raise ValueError(
+                            f"Multiple unknowns detected ({', '.join(blanks)}). "
+                            "Fill all variables except the single target."
+                        )
+                    knowns[var] = float(self.engine.evaluate(raw_txt))
+
+            prefer_heavy = self.precision_mode.currentIndex() == 1
+            out = self.engine.solve_variable_equation(
+                formula, target, knowns, prefer_heavy=prefer_heavy
+            )
+
+            dp = self.var_round.value()
+            fmt_idx = self.var_fmt_mode.currentIndex()
+            as_pct = (fmt_idx == 2) or (fmt_idx == 0 and _is_rate_var(target))
+            as_curr = (fmt_idx == 3)
+
+            def _fmt_root(val: float) -> str:
+                if as_pct:
+                    return f"{val * 100:,.{dp}f}%"
+                if as_curr:
+                    return f"R {val:,.{dp}f}"
+                return f"{val:,.{dp}f}"
+
+            lhs_p, rhs_p = self.engine.evaluator.parse_equation_parts(
+                formula, evaluate=False, mode="variable"
+            )
+            eq_tex = (
+                f"{sp.latex(lhs_p)} = {sp.latex(rhs_p)}"
+                if rhs_p is not None
+                else f"{sp.latex(lhs_p)} = 0"
+            )
+            primary = out["primary"]
+            primary_res = out["residuals"][out["roots"].index(primary)]
+
+            payload = {
+                "eq_tex": eq_tex,
+                "target_tex": sp.latex(sp.Symbol(target)),
+                "subtitle": f"Solved via {out['stage']}",
+                "badge": f"|f(x*)| = {primary_res:.1e} ✓",
+                "roots": [
+                    {
+                        "display": _fmt_root(r),
+                        "raw": str(r),
+                        "is_primary": (r == primary),
+                    }
+                    for r in out["roots"]
+                ],
+                "error": None,
+            }
+            self.var_display.page().runJavaScript(
+                f"renderVarView({json.dumps(payload)});"
+            )
+            self.db.log_calculation(
+                f"Solve {target}", "Variable Calc", formula, str(primary)
+            )
+
+        except Exception as e:
+            self.var_display.page().runJavaScript(
+                f"renderVarView({json.dumps({'error': str(e)})});"
+            )
 
     def refresh_formula_list(self):
         self.saved_formulas_list.clear()
@@ -2477,93 +3450,8 @@ class ArgentumGUI(QMainWindow):
                 self.db.delete_formula(name)
                 self.refresh_formula_list()
 
-    def update_variable_inputs(self):
-        for i in reversed(range(self.var_inputs_layout.count())):
-            w = self.var_inputs_layout.itemAt(i).widget()
-            if w:
-                w.setParent(None)
-        formula = self.formula_input.text()
-        match bool(formula):
-            case False:
-                return
 
-        try:
-            clean = formula.replace("%", "*0.01").replace("^", "**")
-            #clean = soft_conversion(formula)
-            expr  = sp.sympify(clean)
-            self.current_vars = sorted([str(s) for s in expr.free_symbols])
-            self.var_display.setHtml(self._render_latex_page(sp.latex(expr) + " = 0"))
 
-            self.var_line_edits = {}
-            self.solve_target.clear()
-            for i, var in enumerate(self.current_vars):
-                self.var_inputs_layout.addWidget(
-                    QLabel(f"{var}:"), i // 3, (i % 3) * 2)
-                le = QLineEdit()
-                le.setPlaceholderText("Value or ?")
-                self.var_inputs_layout.addWidget(le, i // 3, (i % 3) * 2 + 1)
-                self.var_line_edits[var] = le
-                self.solve_target.addItem(var)
-        except Exception:
-            pass
-
-    def _render_latex_page(self, latex_str: str) -> str:
-        return f"""<html>
-<head>
-<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
-<style>
-body{{background:{cp['C_BLACK']};color:{cp['C_WHITE']};font-family:sans-serif;
-     padding:10px;display:flex;justify-content:center;align-items:center;height:90vh;}}
-.card{{background:{cp['C_DARKER_BG']};border:1px solid {cp['C_BORDER_333']};
-       border-radius:8px;padding:16px;width:90%;text-align:center;}}
-</style>
-</head>
-<body>
-<div class="card">\\[ {latex_str} \\]</div>
-</body></html>"""
-
-    def render_latex(self, latex_str: str):
-        self.var_display.setHtml(self._render_latex_page(latex_str))
-
-    def handle_variable_calculation(self):
-        formula = self.formula_input.text()
-        target  = self.solve_target.currentText()
-        match (bool(formula), bool(target)):
-            case (False, _) | (_, False):
-                return
-
-        try:
-            knowns = {}
-            for var, le in self.var_line_edits.items():
-                match var == target:
-                    case False:
-                        knowns[var] = float(
-                            self.engine.evaluate(le.text() or "0"))
-
-            clean = formula.replace("%", "*0.01").replace("^", "**")
-
-            match self.precision_mode.currentIndex():
-                case 1:
-                    res = self.engine.heavy_duty_solver(clean, target, **knowns)
-                case _:
-                    res = self.engine.universal_solver(clean, target, **knowns)
-
-            dp = self.var_round.value()
-            display_res = f"{res * 100:,.{dp}f}\\%" \
-                if any(c in target.lower() for c in ["i", "rate", "r"]) \
-                else f"{res:,.{dp}f}"
-
-            sym_expr   = sp.sympify(clean)
-            final_latex = (f"{sp.latex(sym_expr)} = 0 \\implies "
-                           f"{target} = {display_res}")
-            self.render_latex(final_latex)
-            self.db.log_calculation(f"Solve {target}", "Variable Calc",
-                                    formula, str(res))
-
-        except Exception as e:
-            self.var_display.setHtml(
-                f"<body style='background:{cp['C_BLACK']};color:{cp['C_CRIMSON']};"
-                f"padding:20px;'><b>Error:</b> {e}</body>")
 
     # ═════════════════════════════════════════════════════════════════════════
     # TAB 2 - Rate Converter
@@ -4578,7 +5466,7 @@ body{{background:{cp['C_BLACK']};color:{cp['C_WHITE']};font-family:sans-serif;
             case False: self.loan_period_k_row.setVisible(False)
 
     def handle_loan_calculation(self):
-        from Loan import LoanEngine
+        from Main_files.specialised_maths_tools.Loan import LoanEngine
         try:
             def _g(edit, default="0"):
                 val = edit.text().strip()
@@ -4704,6 +5592,358 @@ body{{background:{cp['C_BLACK']};color:{cp['C_WHITE']};font-family:sans-serif;
             QMessageBox.critical(self, "Loan Engine Error",
                                  f"Calculation failed: {e}")
             traceback.print_exc()
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # TAB 10 - Stochastic Sheet Engine (lazy-built)
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def init_sheet_tab(self) -> QWidget:
+        from Main_files.utilities.sheet_engine import SheetGraph
+
+        self.sheet_graph = SheetGraph()
+        self.sheet_model = SheetTableModel(self.sheet_graph, rows=100, cols=26)
+        self._sheet_hud_prev: dict[str, str] = {}
+
+        widget = QWidget()
+        outer = QVBoxLayout(widget)
+        outer.setSpacing(6)
+
+        # ── Row 1: Formula Bar + Dual Rounding Controls ───────────────────────
+        fbar = QHBoxLayout()
+        fbar.setSpacing(6)
+
+        self.sheet_addr_lbl = QLabel("A1")
+        self.sheet_addr_lbl.setFixedWidth(48)
+        self.sheet_addr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sheet_addr_lbl.setStyleSheet(
+            f"background:{cp['C_BG_2B2B2B']};color:{cp['C_CYAN']};"
+            f"border:1px solid {cp['C_BORDER_333']};border-radius:4px;"
+            f"font-family:{fs['monospace']};font-weight:bold;padding:4px;"
+        )
+        fbar.addWidget(self.sheet_addr_lbl)
+
+        self.sheet_formula_bar = QLineEdit()
+        self.sheet_formula_bar.setFont(QFont("Fira Code", 11))
+        self.sheet_formula_bar.setPlaceholderText(
+            "Value, =Formula (e.g. =A1*[1+B1]^C1, =TVAR(D1,0.95)), or ~Dist (e.g. ~Poi(4), ~N(100,15), ~GMM(...))"
+        )
+        self.sheet_formula_bar.returnPressed.connect(self._commit_sheet_formula_bar)
+        fbar.addWidget(self.sheet_formula_bar, 1)
+
+        fbar.addWidget(QLabel("Vis d.p.:"))
+        self.sheet_vis_dp = QSpinBox()
+        self.sheet_vis_dp.setRange(-1, 12)
+        self.sheet_vis_dp.setSpecialValueText("Full")
+        self.sheet_vis_dp.setValue(4)
+        self.sheet_vis_dp.setFixedWidth(68)
+        self.sheet_vis_dp.valueChanged.connect(self._on_sheet_rounding_changed)
+        fbar.addWidget(self.sheet_vis_dp)
+
+        fbar.addWidget(QLabel("Core d.p.:"))
+        self.sheet_core_dp = QSpinBox()
+        self.sheet_core_dp.setRange(-1, 12)
+        self.sheet_core_dp.setSpecialValueText("Off")
+        self.sheet_core_dp.setValue(-1)
+        self.sheet_core_dp.setFixedWidth(68)
+        self.sheet_core_dp.valueChanged.connect(self._on_sheet_rounding_changed)
+        fbar.addWidget(self.sheet_core_dp)
+
+        outer.addLayout(fbar)
+
+        # ── Row 2: Mode Toggles (DAG, Heatmap, Phantom Shock, Dead Wood, HUD) ─
+        modes = QHBoxLayout()
+        modes.setSpacing(6)
+
+        _TGL = (
+            f"QPushButton{{background:{cp['C_BG_1A1A1A']};color:{cp['C_WHITE']};"
+            f"border:1px solid {cp['C_BORDER_333']};border-radius:5px;"
+            f"padding:5px 10px;font-size:11px;text-transform:none;}}"
+            f"QPushButton:checked{{background:{cp['C_BG_2B2B2B']};color:{cp['C_CYAN']};"
+            f"border:1px solid {cp['C_CYAN']};}}"
+        )
+
+        def _toggle_btn(label: str, slot) -> QPushButton:
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setStyleSheet(_TGL)
+            b.toggled.connect(slot)
+            modes.addWidget(b)
+            return b
+
+        self.btn_sheet_dag = _toggle_btn("☍ DAG X-Ray", self._toggle_sheet_dag)
+        self.btn_sheet_heat = _toggle_btn("🌡 Sensitivity Heatmap", self._toggle_sheet_heatmap)
+        self.btn_sheet_shock = _toggle_btn("⚡ Phantom Shock", self._toggle_sheet_shock)
+        self.btn_sheet_dead = _toggle_btn("🪵 Dead Wood", self._toggle_sheet_dead_wood)
+
+        self.btn_sheet_reset_shock = QPushButton("Reset Shock")
+        self.btn_sheet_reset_shock.setObjectName("Destructive")
+        self.btn_sheet_reset_shock.setVisible(False)
+        self.btn_sheet_reset_shock.setFixedHeight(28)
+        self.btn_sheet_reset_shock.clicked.connect(self._reset_sheet_shock)
+        modes.addWidget(self.btn_sheet_reset_shock)
+
+        modes.addStretch()
+
+        pin_btn = QPushButton("📌 Pin / Unpin HUD")
+        pin_btn.setStyleSheet(_TGL)
+        pin_btn.clicked.connect(self._toggle_pin_selected_hud)
+        modes.addWidget(pin_btn)
+
+        outer.addLayout(modes)
+
+        # ── Row 3: Grid + Right HUD/Inspector Drawer ──────────────────────────
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.sheet_view = SheetTableView()
+        self.sheet_view.setModel(self.sheet_model)
+        self.sheet_view.setAlternatingRowColors(True)
+        self.sheet_view.horizontalHeader().setDefaultSectionSize(115)
+        self.sheet_view.verticalHeader().setDefaultSectionSize(26)
+        self.sheet_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sheet_view.customContextMenuRequested.connect(self._show_sheet_context_menu)
+        self.sheet_view.selectionModel().currentChanged.connect(self._on_sheet_cell_selected)
+        self.sheet_model.sheet_changed.connect(self._refresh_sheet_sidebar)
+        splitter.addWidget(self.sheet_view)
+
+        # Right sidebar: Selected Cell Inspector + Floating HUD Watch Cards
+        side = QFrame()
+        side.setMinimumWidth(230)
+        side.setMaximumWidth(300)
+        side.setStyleSheet(
+            f"QFrame{{background:{cp['C_DARKER_BG']};border:1px solid {cp['C_BORDER_333']};"
+            f"border-radius:6px;padding:6px;}}"
+        )
+        sl = QVBoxLayout(side)
+        sl.setSpacing(6)
+
+        insp_hdr = QLabel("CELL INSPECTOR")
+        insp_hdr.setStyleSheet(
+            f"color:{cp['C_CYAN']};font-weight:bold;font-size:11px;border:none;"
+        )
+        sl.addWidget(insp_hdr)
+
+        self.sheet_inspector = QTextEdit()
+        self.sheet_inspector.setReadOnly(True)
+        self.sheet_inspector.setMaximumHeight(180)
+        self.sheet_inspector.setFont(QFont("JetBrains Mono", 9))
+        sl.addWidget(self.sheet_inspector)
+
+        sl.addWidget(_make_divider())
+
+        hud_hdr = QLabel("HUD WATCH CARDS")
+        hud_hdr.setStyleSheet(
+            f"color:{cp['C_EMERALD']};font-weight:bold;font-size:11px;border:none;"
+        )
+        sl.addWidget(hud_hdr)
+
+        hud_scroll = QScrollArea()
+        hud_scroll.setWidgetResizable(True)
+        hud_scroll.setStyleSheet("border:none;background:transparent;")
+        self.sheet_hud_container = QWidget()
+        self.sheet_hud_layout = QVBoxLayout(self.sheet_hud_container)
+        self.sheet_hud_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.sheet_hud_layout.setContentsMargins(0, 0, 0, 0)
+        self.sheet_hud_layout.setSpacing(6)
+        hud_scroll.setWidget(self.sheet_hud_container)
+        sl.addWidget(hud_scroll, 1)
+
+        splitter.addWidget(side)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([820, 250])
+        outer.addWidget(splitter, 1)
+
+        # Select A1 initially
+        self.sheet_view.setCurrentIndex(self.sheet_model.index(0, 0))
+        self._refresh_sheet_sidebar()
+        return widget
+
+    def _current_sheet_addr(self) -> str:
+        idx = self.sheet_view.currentIndex()
+        if not idx.isValid():
+            return "A1"
+        return self.sheet_model.addr_from_rc(idx.row(), idx.column())
+
+    def _on_sheet_cell_selected(self, current, previous=None):
+        if not current.isValid():
+            return
+        addr = self.sheet_model.addr_from_rc(current.row(), current.column())
+        self.sheet_addr_lbl.setText(addr)
+
+        node = self.sheet_graph.cells.get(addr)
+        if self.sheet_model.shock_active and addr in self.sheet_model.shock_map:
+            self.sheet_formula_bar.setText(str(self.sheet_model.shock_map[addr]))
+        else:
+            self.sheet_formula_bar.setText(node.raw_input if node else "")
+
+        # Sync rounding spinboxes without triggering re-eval
+        self.sheet_vis_dp.blockSignals(True)
+        self.sheet_core_dp.blockSignals(True)
+        vis = 4 if node is None else (-1 if node.visual_dp is None else node.visual_dp)
+        core = -1 if (node is None or node.core_dp is None) else node.core_dp
+        self.sheet_vis_dp.setValue(vis)
+        self.sheet_core_dp.setValue(core)
+        self.sheet_vis_dp.blockSignals(False)
+        self.sheet_core_dp.blockSignals(False)
+
+        self.sheet_view.set_dag_state(self.btn_sheet_dag.isChecked(), addr)
+        if self.sheet_model.heatmap_active:
+            self.sheet_model.update_heatmap_for(addr)
+        self._refresh_sheet_sidebar()
+
+    def _commit_sheet_formula_bar(self):
+        idx = self.sheet_view.currentIndex()
+        if not idx.isValid():
+            idx = self.sheet_model.index(0, 0)
+        self.sheet_model.setData(idx, self.sheet_formula_bar.text(), Qt.ItemDataRole.EditRole)
+        self.sheet_view.viewport().update()
+
+    def _on_sheet_rounding_changed(self):
+        addr = self._current_sheet_addr()
+        node = self.sheet_graph.get_or_create(addr)
+        v_dp = self.sheet_vis_dp.value()
+        c_dp = self.sheet_core_dp.value()
+        node.visual_dp = None if v_dp < 0 else v_dp
+        node.core_dp = None if c_dp < 0 else c_dp
+        self.sheet_graph._propagate_downstream(addr)
+        self.sheet_model.refresh_all()
+
+    def _toggle_sheet_dag(self, checked: bool):
+        self.sheet_view.set_dag_state(checked, self._current_sheet_addr())
+
+    def _toggle_sheet_heatmap(self, checked: bool):
+        self.sheet_model.heatmap_active = checked
+        self.sheet_model.update_heatmap_for(self._current_sheet_addr() if checked else None)
+
+    def _toggle_sheet_shock(self, checked: bool):
+        self.sheet_model.shock_active = checked
+        self.btn_sheet_reset_shock.setVisible(checked)
+        if not checked:
+            self.sheet_model.shock_map.clear()
+            self.sheet_model.shock_deltas.clear()
+        self.sheet_model.refresh_all()
+
+    def _reset_sheet_shock(self):
+        self.sheet_model.shock_map.clear()
+        self.sheet_model.shock_deltas.clear()
+        self.sheet_model.refresh_all()
+
+    def _toggle_sheet_dead_wood(self, checked: bool):
+        self.sheet_model.dead_wood_active = checked
+        self.sheet_model.dead_wood_set = (
+            set(self.sheet_graph.find_dead_wood()) if checked else set()
+        )
+        self.sheet_model.refresh_all()
+
+    def _toggle_pin_selected_hud(self):
+        addr = self._current_sheet_addr()
+        node = self.sheet_graph.get_or_create(addr)
+        node.pinned_hud = not node.pinned_hud
+        if self.sheet_model.dead_wood_active:
+            self.sheet_model.dead_wood_set = set(self.sheet_graph.find_dead_wood())
+        self.sheet_model.refresh_all()
+
+    def _show_sheet_context_menu(self, pos):
+        idx = self.sheet_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        self.sheet_view.setCurrentIndex(idx)
+        menu = QMenu(self)
+        act_pin = menu.addAction("📌 Toggle Pin to HUD")
+        act_clr = menu.addAction("✖ Clear Cell")
+        chosen = menu.exec(self.sheet_view.viewport().mapToGlobal(pos))
+        match chosen:
+            case a if a == act_pin:
+                self._toggle_pin_selected_hud()
+            case a if a == act_clr:
+                self.sheet_model.setData(idx, "", Qt.ItemDataRole.EditRole)
+            case _:
+                pass
+
+    def _refresh_sheet_sidebar(self):
+        from Main_files.utilities.sheet_engine import StochasticDist
+
+        # 1. Refresh Selected Cell Inspector
+        addr = self._current_sheet_addr()
+        node = self.sheet_graph.cells.get(addr)
+        if node is None or not node.raw_input:
+            self.sheet_inspector.setHtml(
+                f"<span style='color:{cp['C_SLATE']};'>Cell <b>{addr}</b> is empty.</span>"
+            )
+        else:
+            parts = [
+                f"<b style='color:{cp['C_CYAN']};'>{addr}</b> &nbsp; "
+                f"<span style='color:{cp['C_YELLOW']};'>{node.raw_input}</span><br>"
+                f"<span style='color:{cp['C_SLATE']};'>Val:</span> "
+                f"<b>{node.display_text()}</b><br>"
+                f"<span style='color:{cp['C_SLATE']};'>Up:</span> "
+                f"{', '.join(sorted(node.upstream)) or '—'}<br>"
+                f"<span style='color:{cp['C_SLATE']};'>Down:</span> "
+                f"{', '.join(sorted(node.downstream)) or '—'}"
+            ]
+            if isinstance(node.cached_value, StochasticDist):
+                d = node.cached_value
+                parts.append(
+                    f"<br><span style='color:{cp['C_EMERALD']};'>"
+                    f"E[X]={d.mean:,.4f} | SD={d.std:,.4f}</span>"
+                )
+                try:
+                    parts.append(
+                        f"<br><span style='color:{cp['C_SLATE']};'>"
+                        f"VaR95={d.quantile(0.95):,.4f} | TVaR95={d.tvar(0.95):,.4f}</span>"
+                    )
+                except Exception:
+                    pass
+            self.sheet_inspector.setHtml("".join(parts))
+
+        # 2. Rebuild HUD Watch Cards
+        while self.sheet_hud_layout.count():
+            item = self.sheet_hud_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        pinned = sorted(
+            (a, n) for a, n in self.sheet_graph.cells.items() if n.pinned_hud
+        )
+        if not pinned:
+            lbl = QLabel("Right-click any cell or click 'Pin / Unpin HUD' to track it here.")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color:{cp['C_SLATE']};font-size:10px;border:none;")
+            self.sheet_hud_layout.addWidget(lbl)
+            return
+
+        for p_addr, p_node in pinned:
+            cur_disp = p_node.display_text() or "—"
+            prev_disp = self._sheet_hud_prev.get(p_addr)
+            changed_tag = (
+                f"  <span style='color:{cp['C_YELLOW']};'>(prev: {prev_disp})</span>"
+                if (prev_disp is not None and prev_disp != cur_disp)
+                else ""
+            )
+            self._sheet_hud_prev[p_addr] = cur_disp
+
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame{{background:{cp['C_BG_1A1A1A']};border:1px solid {cp['C_BORDER_333']};"
+                f"border-left:3px solid {cp['C_EMERALD']};border-radius:5px;padding:6px;}}"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(4, 2, 4, 2)
+            cl.setSpacing(2)
+            hdr = QLabel(
+                f"<b style='color:{cp['C_CYAN']};'>{p_addr}</b> "
+                f"<span style='color:{cp['C_SLATE']};font-size:9px;'>{p_node.raw_input[:24]}</span>"
+            )
+            hdr.setStyleSheet("border:none;")
+            val = QLabel(
+                f"<b style='color:{cp['C_WHITE']};font-size:13px;'>{cur_disp}</b>{changed_tag}"
+            )
+            val.setStyleSheet("border:none;")
+            cl.addWidget(hdr)
+            cl.addWidget(val)
+            self.sheet_hud_layout.addWidget(card)
 
     # ═════════════════════════════════════════════════════════════════════════
     # TAB 11 - Admin
@@ -5066,13 +6306,24 @@ body{{background:{cp['C_BLACK']};color:{cp['C_WHITE']};font-family:sans-serif;
         if current:
             self._on_formula_selected(current)
 
-    def _insert_into_calc(self, text: str):
-        """Insert text at cursor in Quick Calc input."""
-        pos = self.calc_input.cursorPosition()
-        cur = self.calc_input.text()
-        self.calc_input.setText(cur[:pos] + text + cur[pos:])
-        self.calc_input.setCursorPosition(pos + len(text))
-        self.calc_input.setFocus()
+    def _insert_into_calc(self, text: str, backstep: int = 0):
+        """Insert operator/template at cursor—or wrap selected text cleanly."""
+        inp = self.calc_input
+        if inp.hasSelectedText() and backstep > 0:
+            sel = inp.selectedText()
+            start = inp.selectionStart()
+            cur = inp.text()
+            prefix = text[:-backstep]
+            suffix = text[-backstep:]
+            new_txt = cur[:start] + prefix + sel + suffix + cur[start + len(sel):]
+            inp.setText(new_txt)
+            inp.setCursorPosition(start + len(prefix) + len(sel) + len(suffix))
+        else:
+            pos = inp.cursorPosition()
+            cur = inp.text()
+            inp.setText(cur[:pos] + text + cur[pos:])
+            inp.setCursorPosition(pos + len(text) - backstep)
+        inp.setFocus()
 
     # ═════════════════════════════════════════════════════════════════════════
     # TAB 15 - Help
